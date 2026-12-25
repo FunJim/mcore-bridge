@@ -9,7 +9,7 @@ import torch
 
 from mcore_bridge.utils import get_env_args, get_logger
 
-from .qsa_block_sparse_attn import build_bitpacked_sel, qsa_block_sparse_attention
+from .qsa_block_sparse_attn import build_bitpacked_sel, compact_bitmap, qsa_block_sparse_attention
 
 logger = get_logger()
 
@@ -166,6 +166,26 @@ def _block_form(indices, layout: _PackedBlockLayout, block_size: int):
             layout.block_last_token.to(torch.int32))
 
 
+def _compact_attention(query, key, value, ids, q_pos, cu, scale, ratio):
+    """Retain the original 64-row query tiles in order, omitting entirely remote tiles."""
+    if ids.shape[0] != query.shape[0] or len(q_pos) != ids.shape[0]:
+        raise ValueError('Expected one compact selection per local query')
+    total = key.shape[0]
+    device = query.device
+    layout = _PackedBlockLayout(cu, ratio, device)
+    tiles, inverse = torch.unique_consecutive(q_pos // 64, return_inverse=True)
+    rows = inverse * 64 + q_pos % 64
+    positions = (tiles[:, None] * 64 + torch.arange(64, device=device)).flatten().clamp_max_(total - 1)
+    starts = layout.token_start[positions].int()
+    bases = layout.token_block_start[positions].int()
+    positions = positions.int()
+    sel = compact_bitmap(ids, rows, positions, starts, bases, layout.num_blocks, ratio)
+    packed_q = query.new_zeros((len(positions), *query.shape[1:])).index_copy(0, rows, query)
+    result = qsa_block_sparse_attention(packed_q, key, value, sel, starts, positions, bases, starts,
+                                        layout.block_first_token.int(), layout.block_last_token.int(), scale, ratio)
+    return result.index_select(0, rows)
+
+
 def qsa_sparse_attention_thd(q, k, v, indices, cu_seqlens, scale, block_size):
     """``q`` [T, Hq, D], ``k``/``v`` [S, Hkv, D], ``indices`` [T, K] (-1 pad).
 
@@ -180,9 +200,7 @@ def qsa_sparse_attention_thd(q, k, v, indices, cu_seqlens, scale, block_size):
     if q.shape[-1] & (q.shape[-1] - 1):
         raise RuntimeError(f'QSA sparse attention needs a power-of-two head dim, got {q.shape[-1]}.')
     if q.shape[0] != k.shape[0]:
-        # The kernel bounds keys by len(q), so callers must equalise q/k lengths first
-        # (_forward_cp scatters the local query shard into a full-length buffer).
-        raise ValueError(f'QSA sparse attention needs len(q) == len(k), got {q.shape[0]} vs {k.shape[0]}.')
+        raise ValueError(f'Full packed token indices need len(q) == len(k), got {q.shape[0]} vs {k.shape[0]}.')
     cu = _align_cu_seqlens(cu_seqlens, q.shape[0]) if cu_seqlens is not None else None
     if cu is None:
         raise ValueError(f'QSA packed attention needs cu_seqlens whose last entry is {q.shape[0]}, '
@@ -315,9 +333,9 @@ class QSASparseCoreAttention(torch.nn.Module):
         if thd and int(cu_q[-1]) != key_full.shape[0]:
             raise ValueError(f'QSA thd CP: cu_seqlens ends at {int(cu_q[-1])} but the gathered keys have '
                              f'{key_full.shape[0]} tokens; packed_seq_params do not match this shard.')
-        # The kernel requires len(q) == len(k): scatter local queries into a full-length buffer,
-        # run, take our rows back; padding rows carry all -1 selection and produce nothing.
         if thd:
+            if indices.dtype == torch.int32 and indices.shape[0] == query.shape[0]:
+                return _compact_attention(query, key_full, value_full, indices, q_pos, cu_q, scale, self.block_size)
             local_idx = indices[q_pos]
             out_full = qsa_sparse_attention(
                 *self._scatter_q_to_full(query, key_full, value_full, local_idx, q_pos),

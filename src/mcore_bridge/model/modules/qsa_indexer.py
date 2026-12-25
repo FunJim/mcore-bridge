@@ -60,7 +60,7 @@ def _packed_query_ranges(start, end, cp_size, cp_rank):
 
 
 @torch.no_grad()
-def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk, *, cp_size=1, cp_rank=0):
+def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk, *, cp_size=1, cp_rank=0, compact=False):
     """Score each packed document against its own complete blocks.
 
     Return pack-space block IDs with the same padded width as global scoring.
@@ -68,17 +68,26 @@ def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk, 
     complete block. Stable sorting retains the earlier block on score ties.
     Zigzag CP keeps the original GEMM tiles for numerical parity, skips tiles
     with no local queries and sorts only the rows consumed by this rank.
+    Compact output stores document-relative int32 IDs in local query order
+    with -1 for masked slots. The consumer reconstructs the causal tail.
     """
     if not 0 <= cp_rank < cp_size:
         raise ValueError(f'Invalid context parallel rank {cp_rank} for size {cp_size}')
     total, heads, dim = q.shape
     k = min(block_topk, block_keys.shape[0])
-    top_blocks = torch.zeros(total, k, dtype=torch.long, device=q.device)
-    keep = torch.zeros(total, k, dtype=torch.bool, device=q.device)
+    if compact:
+        top_blocks = torch.full((total // cp_size, k), -1, dtype=torch.int32, device=q.device)
+        keep = None
+    else:
+        top_blocks = torch.zeros(total, k, dtype=torch.long, device=q.device)
+        keep = torch.zeros(total, k, dtype=torch.bool, device=q.device)
     boundaries = cu_seqlens.tolist()
     block_start = 0
     scale = math.sqrt(dim)
     for doc_start, doc_end in zip(boundaries, boundaries[1:]):
+        if compact and (doc_end - doc_start) % (2 * cp_size):
+            raise ValueError('Packed QSA requires padded zigzag document lengths')
+        local_start = doc_start // cp_size
         blocks = (doc_end - doc_start) // compress_ratio
         block_end = block_start + blocks
         if blocks and k:
@@ -101,10 +110,19 @@ def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk, 
                     valid = block_ids[None, :width] < visible[:, None]
                     local.masked_fill_(~valid, float('-inf'))
                     selected = _stable_topk_indices(local, local_k)
-                    top_blocks[left:right, :local_k] = selected + block_start
-                    keep[left:right, :local_k] = valid.gather(1, selected)
+                    if compact:
+                        local_end = local_start + (right - left)
+                        ids = selected.masked_fill(~valid.gather(1, selected), -1)
+                        top_blocks[local_start:local_end, :local_k] = ids
+                        local_start = local_end
+                        del ids
+                    else:
+                        top_blocks[left:right, :local_k] = selected + block_start
+                        keep[left:right, :local_k] = valid.gather(1, selected)
                     del local, selected, valid
                 del scores
+            if compact and local_start != doc_end // cp_size:
+                raise RuntimeError('Incomplete compact QSA query rows')
         block_start = block_end
     return top_blocks, keep
 
@@ -325,6 +343,7 @@ class QSAIndexer(nn.Module):
                                  force_materialize: bool = False,
                                  *,
                                  projected: bool = False,
+                                 compact: bool = False,
                                  cp_size: int = 1,
                                  cp_rank: int = 0) -> torch.Tensor:
         """QSA selection for packed (thd) inputs, indices in pack space. Standalone: the causal
@@ -333,6 +352,7 @@ class QSAIndexer(nn.Module):
         Args:
             hidden_tok: ``[T, h]`` packed tokens or concatenated raw Q/K when already projected.
             projected: The caller ran the frozen token-wise projection before gathering CP shards.
+            compact: Return local int32 block IDs for the packed CP attention kernel.
             freqs: rotary angles ``[T, ...]``; each row already encodes that token's
                 in-document position, so they are reused as-is.
             cu_seqlens: ``[D+1]`` int document boundaries (``cu[0] == 0``, ``cu[-1] == T``).
@@ -401,9 +421,10 @@ class QSAIndexer(nn.Module):
         block_keys = apply_rope(pooled, cos[first_pack], sin[first_pack])  # [NB, d]
 
         # ---- score only in-document blocks, chunked over queries ----
-        q_nblocks = (pos_in_doc + 1) // R  # [T]
         top_blocks, keep = _score_packed_blocks(
-            q, block_keys, cu_seqlens, R, self.block_topk, cp_size=cp_size, cp_rank=cp_rank)
+            q, block_keys, cu_seqlens, R, self.block_topk, cp_size=cp_size, cp_rank=cp_rank, compact=compact)
+        if compact:
+            return top_blocks
         k = top_blocks.shape[1]
 
         # ---- top-k blocks -> token indices ----
@@ -414,6 +435,7 @@ class QSAIndexer(nn.Module):
         top_idx = torch.where(top_keep, top_idx, top_idx.new_full((), -1))
 
         # ---- tail: the query's own partial block, causally truncated ----
+        q_nblocks = (pos_in_doc + 1) // R  # [T]
         tail_base = cu_seqlens[token_doc].long() + q_nblocks * R  # [T]
         tail_idx = tail_base.unsqueeze(-1) + arange_r[None, :]  # [T, R]
         token_pos = torch.arange(T, device=device)

@@ -42,6 +42,32 @@ def test_qsa_thd_project_before_gather():
     assert torch.equal(actual, expected)
 
 
+@pytest.mark.parametrize('ratio', [3, 4])
+def test_compact_attention_matches_scattered_queries(ratio):
+    from mcore_bridge.model.modules.kernels import qsa_kernels as kernels
+    torch.manual_seed(43)
+    idx, cfg = _make_idx(compress_ratio=ratio, budget=ratio * 8, device='cuda')
+    hidden, freqs, cu = _packed_inputs(idx, [16, 0, 192, 48, 160], cfg.hidden_size, cfg.indexer_head_dim, 'cuda')
+    reference = idx.select_token_indices_thd(hidden, freqs, cu, force_materialize=True)
+    total = len(hidden)
+    for rank in (0, 3, 7):
+        rows = kernels._cp_query_global_positions_thd(cu, 8, rank, hidden.device)
+        compact = idx.select_token_indices_thd(
+            hidden, freqs, cu, force_materialize=True, compact=True, cp_size=8, cp_rank=rank)
+        assert compact.shape == (len(rows), 8) and compact.dtype == torch.int32
+        query = torch.randn(len(rows), 4, 64, dtype=torch.bfloat16, device='cuda', requires_grad=True)
+        key = torch.randn(total, 1, 64, dtype=torch.bfloat16, device='cuda', requires_grad=True)
+        value = torch.randn_like(key, requires_grad=True)
+        full = kernels.QSASparseCoreAttention._scatter_q_to_full(query, key, value, reference[rows], rows)
+        expected = kernels.qsa_sparse_attention_thd(*full, cu, 0.125, ratio)[rows]
+        actual = kernels._compact_attention(query, key, value, compact, rows, cu, 0.125, ratio)
+        assert torch.equal(expected, actual)
+        grad = torch.randn_like(actual)
+        inputs = (query, key, value)
+        for left, right in zip(torch.autograd.grad(expected, inputs, grad), torch.autograd.grad(actual, inputs, grad)):
+            assert torch.equal(left, right)
+
+
 def test_qsa_thd_chunked_matches_single_chunk_bitwise(monkeypatch):
     """Chunked (token, block) scoring must be bitwise identical to the un-chunked reference.
 

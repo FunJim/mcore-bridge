@@ -373,6 +373,42 @@ def selection_to_block_bitmap(indices: Tensor, num_tokens: int, block_size: int)
 
 
 @triton.jit
+def _set_compact_bits_kernel(IDS, ROWS, POSITION, START, BASE, SEL, WIDTH, WORDS, NB, RATIO: tl.constexpr,
+                             TILE: tl.constexpr):
+    source = tl.program_id(0).to(tl.int64)
+    row = tl.load(ROWS + source).to(tl.int64)
+    pos = tl.load(POSITION + row) - tl.load(START + row)
+    base = tl.load(BASE + row)
+    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    local_id = tl.load(IDS + source * WIDTH + cols, mask=cols < WIDTH, other=-1)
+    partial = (cols == WIDTH) & ((pos + 1) % RATIO != 0)
+    local_id = tl.where(partial, pos // RATIO, local_id)
+    block = base + tl.maximum(local_id, 0)
+    bits = tl.full((TILE, ), 1, tl.int32) << (block & 31)
+    tl.atomic_or(SEL + row * WORDS + (block >> 5), bits, mask=(local_id >= 0) & (block < NB))
+
+
+def compact_bitmap(ids, rows, positions, starts, bases, num_blocks, ratio):
+    """Set document-relative selected blocks and the causal partial block directly in the bitmap."""
+    words = (num_blocks + 31) // 32
+    sel = torch.zeros(positions.shape[0], words, device=ids.device, dtype=torch.int32)
+    width = ids.shape[1]
+    _set_compact_bits_kernel[(len(rows), triton.cdiv(width + 1, 256))](
+        ids.contiguous(),
+        rows.contiguous(),
+        positions,
+        starts,
+        bases,
+        sel,
+        width,
+        words,
+        num_blocks,
+        RATIO=ratio,
+        TILE=256)
+    return sel
+
+
+@triton.jit
 def _set_sel_bits_kernel(
     INDICES,
     BLKBASE,

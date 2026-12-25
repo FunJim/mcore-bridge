@@ -259,6 +259,7 @@ class Qwen4ExpLayer(TransformerLayer):
             cu,
             force_materialize=cp_size > 1,
             projected=optimized,
+            compact=optimized,
             cp_size=cp_size if local_queries else 1,
             cp_rank=mpu.get_context_parallel_rank() if local_queries else 0)
 
