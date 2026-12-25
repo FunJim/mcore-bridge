@@ -279,6 +279,23 @@ def test_cuda_bitpacked_sel_empty_and_all_pad():
 
 
 @requires_cuda
+def test_local_queries_can_attend_last_global_key_tile():
+    q = torch.zeros(64, 2, 64, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+    k = torch.zeros(192, 1, 64, device='cuda', dtype=q.dtype, requires_grad=True)
+    v = torch.ones_like(k, requires_grad=True)
+    first = torch.arange(0, len(k), 4, device='cuda', dtype=torch.int32)
+    base = torch.zeros(len(q), device='cuda', dtype=torch.int32)
+    hi = torch.full_like(base, len(k) - 1)
+    selected = build_bitpacked_sel(hi[:, None].long(), base, base, len(first), 4)
+    output = qsa_block_sparse_attention(q, k, v, selected, base, hi, base, base, first, first + 3, 0.125, 4)
+    torch.testing.assert_close(output, torch.ones_like(q), rtol=0, atol=0)
+    output.sum().backward()
+    expected = torch.zeros_like(v)
+    expected[-4:] = q.shape[0] * q.shape[1] / 4
+    torch.testing.assert_close(v.grad, expected, rtol=0, atol=0)
+
+
+@requires_cuda
 @pytest.mark.parametrize('lens,ratio', [([61, 128], 4), ([260, 131], 4), ([65, 33, 129, 7], 3)], ids=lambda x: str(x))
 def test_cuda_qsa_block_sparse_attention_bitpacked_matches_uint8(lens, ratio):
     _, idx_cpu = _selection_rows(lens, ratio)
