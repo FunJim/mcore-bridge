@@ -30,6 +30,18 @@ def _make_idx(compress_ratio, budget, device):
     return idx, cfg
 
 
+@torch.no_grad()
+def test_qsa_thd_project_before_gather():
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    torch.manual_seed(42)
+    idx, cfg = _make_idx(compress_ratio=4, budget=32, device=device)
+    hidden, freqs, cu = _packed_inputs(idx, [64, 192], cfg.hidden_size, cfg.indexer_head_dim, device)
+    expected = idx.select_token_indices_thd(hidden, freqs, cu, force_materialize=True)
+    projected = torch.cat([idx.index_qk_proj(shard)[0] for shard in hidden.chunk(2)])
+    actual = idx.select_token_indices_thd(projected, freqs, cu, force_materialize=True, projected=True)
+    assert torch.equal(actual, expected)
+
+
 def test_qsa_thd_chunked_matches_single_chunk_bitwise(monkeypatch):
     """Chunked (token, block) scoring must be bitwise identical to the un-chunked reference.
 

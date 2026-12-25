@@ -197,6 +197,11 @@ class Qwen4ExpLayer(TransformerLayer):
         return self.self_attention.indexer.selection_as_token_indices(hidden_states, rotary_pos_emb)
 
     def _qsa_select_indices_thd(self, hidden_states, rotary_pos_emb, packed_seq_params, position_ids=None):
+        cp_size = self.config.context_parallel_size
+        partition = getattr(packed_seq_params, 'cp_partition_mode', getattr(self.config, 'cp_partition_mode', 'zigzag'))
+        local_queries = cp_size > 1 and partition == 'zigzag'
+        indexer = self.self_attention.indexer
+        optimized = local_queries and indexer.optimize_cp
         if self.config.sequence_parallel and self.config.tensor_model_parallel_size > 1:
             hidden_states = gather_from_sequence_parallel_region(hidden_states, tensor_parallel_output_grad=False)
         psp_for_cp = None
@@ -212,6 +217,9 @@ class Qwen4ExpLayer(TransformerLayer):
             else:
                 psp_for_cp = packed_seq_params
             local_len = hidden_states.shape[0]
+            if optimized:
+                with torch.no_grad():
+                    hidden_states = indexer.index_qk_proj(hidden_states)[0]
             hidden_states = reconstruct_tensor_cp(hidden_states, psp_for_cp, dim=0)
         # Without rope fusion the freq table arrives pre-indexed per token (zigzag-sharded under
         # CP); with fusion, index the raw table by the CP-reconstructed per-doc ids.
@@ -245,14 +253,12 @@ class Qwen4ExpLayer(TransformerLayer):
                                'boundaries, but it is missing.')
         cu = Qwen4ExpTextPLELayer._normalize_cu_seqlens(cu, hidden_states.shape[0])
         hidden_tok = hidden_states.reshape(hidden_states.shape[0], -1)
-        cp_size = self.config.context_parallel_size
-        partition = getattr(packed_seq_params, 'cp_partition_mode', getattr(self.config, 'cp_partition_mode', 'zigzag'))
-        local_queries = cp_size > 1 and partition == 'zigzag'
-        return self.self_attention.indexer.select_token_indices_thd(
+        return indexer.select_token_indices_thd(
             hidden_tok,
             freqs,
             cu,
             force_materialize=cp_size > 1,
+            projected=optimized,
             cp_size=cp_size if local_queries else 1,
             cp_rank=mpu.get_context_parallel_rank() if local_queries else 0)
 

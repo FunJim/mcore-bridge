@@ -4,6 +4,8 @@ import torch
 from megatron.core.extensions.transformer_engine import TELinear
 from torch import nn
 
+from mcore_bridge.utils import get_env_args
+
 # Byte budget for the transient score tile: scoring is chunked over queries to avoid OOM.
 # Tests monkeypatch this to compare chunked vs un-chunked selection.
 _QSA_INDEX_SCORE_CHUNK_BYTES = 1024 * 1024 * 1024
@@ -119,6 +121,8 @@ class QSAIndexer(nn.Module):
     def __init__(self, config, tp_group=None):
         super().__init__()
         self.config = config
+        self.optimize_cp = getattr(config, 'context_parallel_size', 1) > 1 and get_env_args(
+            'QSA_CP_OPTIMIZED', bool, False)
         self.tp_group = tp_group
         self.index_n_heads = config.indexer_n_heads
         self.index_kv_heads = config.indexer_kv_heads
@@ -320,13 +324,15 @@ class QSAIndexer(nn.Module):
                                  cu_seqlens: torch.Tensor,
                                  force_materialize: bool = False,
                                  *,
+                                 projected: bool = False,
                                  cp_size: int = 1,
                                  cp_rank: int = 0) -> torch.Tensor:
         """QSA selection for packed (thd) inputs, indices in pack space. Standalone: the causal
         prefix is per-document (from ``cu_seqlens``) and the batch dim is flattened into ``T``.
 
         Args:
-            hidden_tok: ``[T, h]`` packed tokens (the dummy batch dim squeezed out).
+            hidden_tok: ``[T, h]`` packed tokens or concatenated raw Q/K when already projected.
+            projected: The caller ran the frozen token-wise projection before gathering CP shards.
             freqs: rotary angles ``[T, ...]``; each row already encodes that token's
                 in-document position, so they are reused as-is.
             cu_seqlens: ``[D+1]`` int document boundaries (``cu[0] == 0``, ``cu[-1] == T``).
@@ -353,7 +359,7 @@ class QSAIndexer(nn.Module):
         pos_in_doc = torch.arange(T, device=device) - cu_seqlens[token_doc].long()  # [T]
 
         # ---- project to indexer q/k ----
-        qk = self.index_qk_proj(hidden_tok)[0]
+        qk = hidden_tok if projected else self.index_qk_proj(hidden_tok)[0]
         q, token_k = torch.split(
             qk, [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1)
         q = q.view(T, self.index_n_heads, self.index_head_dim)
