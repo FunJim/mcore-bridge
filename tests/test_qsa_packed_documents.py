@@ -74,10 +74,13 @@ def test_cp_scoring_matches_attention_rows(monkeypatch, cp_size, ties, chunk_byt
     expected, valid = qi._score_packed_blocks(queries, keys, boundaries, 4, 5)
     original_sort = qi._stable_topk_indices
     original_einsum = torch.einsum
-    sorted_rows, scored_rows = [], []
+    sorted_rows, scored_rows, sorted_elements = [], [], []
+    lengths = boundaries.diff()
+    full_width_work = int((lengths * (lengths // 4)).sum()) // cp_size
 
     def record_sort(scores, count):
         sorted_rows.append(len(scores))
+        sorted_elements.append(scores.numel())
         return original_sort(scores, count)
 
     def record_score(equation, tile, blocks):
@@ -92,7 +95,9 @@ def test_cp_scoring_matches_attention_rows(monkeypatch, cp_size, ties, chunk_byt
         assert torch.equal(selected[rows], expected[rows])
         assert torch.equal(keep[rows], valid[rows])
         assert sum(sorted_rows) == len(rows)
+        assert sum(sorted_elements) < full_width_work
         if chunk_bytes == 4096:
             assert sum(scored_rows) < len(queries)
         sorted_rows.clear()
+        sorted_elements.clear()
         scored_rows.clear()

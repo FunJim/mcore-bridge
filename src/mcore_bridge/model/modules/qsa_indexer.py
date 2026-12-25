@@ -93,9 +93,10 @@ def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk, 
                 scores = torch.einsum('thd,kd->thk', q[start:end].float(), keys)
                 scores = torch.relu(scores).sum(dim=1) / scale
                 for left, right in spans:
-                    local = scores[left - start:right - start]
+                    width = max(local_k, (right - doc_start) // compress_ratio)
+                    local = scores[left - start:right - start, :width]
                     visible = (torch.arange(left, right, device=q.device) - doc_start + 1) // compress_ratio
-                    valid = block_ids[None, :] < visible[:, None]
+                    valid = block_ids[None, :width] < visible[:, None]
                     local.masked_fill_(~valid, float('-inf'))
                     selected = _stable_topk_indices(local, local_k)
                     top_blocks[left:right, :local_k] = selected + block_start
