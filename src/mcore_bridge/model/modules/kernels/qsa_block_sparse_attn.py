@@ -14,6 +14,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from dataclasses import dataclass
 from torch import Tensor
 
 
@@ -609,20 +610,52 @@ def build_tile_index_pair(sel: Tensor, block_first: Tensor, block_last: Tensor, 
     return klist, kcnt, qlist, qcnt
 
 
+@dataclass
+class QSARecomputeState:
+    """One layer in one activation checkpoint, shared by its two forward passes."""
+    blocks: Tensor
+    saved: tuple[Tensor, Tensor] | None = None
+    verify: bool = False
+
+
 class _QSABlockSparseAttn(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size):
+    def forward(ctx, q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size, recompute):
         T, Hq, D = q.shape
-        S, Hkv, _ = k.shape
+        Hkv = k.shape[1]
         assert Hq % Hkv == 0
-        group = Hq // Hkv
         qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
         selc = sel.contiguous()
+        saved = recompute.saved if recompute is not None else None
+        if saved is None or recompute.verify:
+            o, lse = _QSABlockSparseAttn.compute_forward(qc, kc, vc, selc, lo, hi, blk_base, tok_base, block_first,
+                                                         block_last, scale, block_size)
+        if saved is not None:
+            saved_o, saved_lse = saved
+            if saved_o.shape != (T, Hq, D) or saved_lse.shape != (Hq, T):
+                raise RuntimeError('Packed QSA checkpoint layout changed during recomputation')
+            if recompute.verify and (not torch.equal(o, saved_o) or not torch.equal(lse, saved_lse)):
+                raise RuntimeError('Packed QSA recomputation changed output or logsumexp')
+            o, lse = saved
+            recompute.saved = None
+        elif recompute is not None:
+            recompute.saved = o, lse
+        ctx.save_for_backward(qc, kc, vc, selc, lo, hi, blk_base, tok_base, block_first, block_last, o, lse)
+        ctx.scale = scale
+        ctx.group = Hq // Hkv
+        ctx.block_size = block_size
+        return o.to(q.dtype)
+
+    @staticmethod
+    def compute_forward(qc, kc, vc, selc, lo, hi, blk_base, tok_base, block_first, block_last, scale, block_size):
+        T, Hq, D = qc.shape
+        S, Hkv, _ = kc.shape
+        group = Hq // Hkv
         BQ, BK = 64, 64
         klist, kcnt = build_tile_index(selc, block_first, block_last, BQ, BK, S)
-        o = torch.empty(T, Hq, D, device=q.device, dtype=torch.float32)
-        lse = torch.empty(Hq, T, device=q.device, dtype=torch.float32)
+        o = torch.empty(T, Hq, D, device=qc.device, dtype=torch.float32)
+        lse = torch.empty(Hq, T, device=qc.device, dtype=torch.float32)
         grid = (triton.cdiv(T, BQ), Hq)
         _qsa_bs_fwd_kernel[grid](
             qc,
@@ -660,11 +693,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             num_warps=8,
             num_stages=2,
         )
-        ctx.save_for_backward(qc, kc, vc, selc, lo, hi, blk_base, tok_base, block_first, block_last, o, lse)
-        ctx.scale = scale
-        ctx.group = group
-        ctx.block_size = block_size
-        return o.to(q.dtype)
+        return o, lse
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -754,7 +783,7 @@ class _QSABlockSparseAttn(torch.autograd.Function):
             num_warps=8,
             num_stages=1,
         )
-        return dq.to(qc.dtype), dk.to(kc.dtype), dv.to(vc.dtype), None, None, None, None, None, None, None, None, None
+        return (dq.to(qc.dtype), dk.to(kc.dtype), dv.to(vc.dtype)) + (None, ) * 10
 
 
 def qsa_block_sparse_attention(
@@ -770,6 +799,7 @@ def qsa_block_sparse_attention(
     block_last: Tensor,
     scale: float,
     block_size: int = 4,
+    recompute: QSARecomputeState | None = None,
 ) -> Tensor:
     """``q`` [T, Hq, D], ``k``/``v`` [S, Hkv, D], ``sel_blocks`` [T, NB] uint8.
 
@@ -778,7 +808,7 @@ def qsa_block_sparse_attention(
     ``block_first``/``block_last`` [NB] are each block's inclusive token span.
     """
     return _QSABlockSparseAttn.apply(q, k, v, sel_blocks, lo, hi, blk_base, tok_base, block_first, block_last, scale,
-                                     block_size)
+                                     block_size, recompute)
 
 
 def qsa_sparse_attention_from_indices(q: Tensor,

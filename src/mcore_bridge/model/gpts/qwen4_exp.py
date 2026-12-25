@@ -29,6 +29,7 @@ from mcore_bridge.utils.megatron_utils import reconstruct_tensor_cp
 from ..modules import (QSA_SPARSE_KERNEL_ENV, GatedDeltaNet, QSAIndexer, QSASparseCoreAttention,
                        Qwen4ExpTextGatedResidual, Qwen4ExpTextPLELayer, TransformerBlock, TransformerLayer,
                        qsa_sparse_supported, use_qsa_sparse_kernel)
+from ..modules.kernels.qsa_block_sparse_attn import QSARecomputeState
 from ..modules.ple import Qwen4ExpTextNGramEmbedding
 from ..mtp import MultiTokenPredictionLayer
 from ..register import ModelLoader
@@ -63,6 +64,7 @@ class Qwen4ExpLayer(TransformerLayer):
     def __init__(self, config, submodules, layer_number: int = 1, **kwargs):
         super().__init__(config, submodules, layer_number, **kwargs)
         self.ple = None
+        self._qsa_verified = False
         if self.layer_number in config.ple_layer_ids:
             self.ple = Qwen4ExpTextPLELayer(
                 config, config.ple_layer_ids.index(self.layer_number), pg_collection=self.pg_collection)
@@ -100,15 +102,32 @@ class Qwen4ExpLayer(TransformerLayer):
 
         # attention sub-block (mirrors transformers Qwen4ExpTextDecoderLayer.forward)
         hidden_states, hyper_input, injection_weights = self.attn_hyper_connection(hidden_states)
-        qsa_selection, sparse = self._qsa_select(hidden_states, attn_kwargs, kwargs.get('position_ids'))
+        cache = kwargs.get('qsa_cache')
+        state = cache.pop(self.layer_number, None) if cache is not None else None
+        if state is not None:
+            if state.saved is None:
+                raise RuntimeError('Missing QSA output in activation checkpoint')
+            qsa_selection, sparse = state.blocks, True
+            state.verify = not self._qsa_verified
+        else:
+            qsa_selection, sparse = self._qsa_select(hidden_states, attn_kwargs, kwargs.get('position_ids'))
+            if cache is not None and sparse and qsa_selection is not None and qsa_selection.dtype == torch.int32:
+                state = QSARecomputeState(qsa_selection)
+                cache[self.layer_number] = state
+        if state is not None:
+            packed = copy.copy(packed_seq_params)
+            packed.qsa_recompute = state
+            attn_kwargs['packed_seq_params'] = packed
         if qsa_selection is not None:
-            # sparse: int64 indices consumed by QSASparseCoreAttention; mask
-            # fallback: bool mask consumed by TE under attn_mask_type=arbitrary.
             attn_kwargs = dict(attn_kwargs, attention_mask=qsa_selection)
         # `arbitrary` mask type is only needed for the bool-mask (TE) path; the
         # sparse kernel reads the indices and ignores attn_mask_type.
         with self._patch_apply_rotary_pos_emb(), self._qsa_arbitrary_mask(qsa_selection is not None and not sparse):
             hidden_states, _ = self.self_attention(hidden_states=hidden_states, **attn_kwargs)
+        if state is not None and state.verify:
+            if state.saved is not None:
+                raise RuntimeError('QSA recomputation did not consume the saved attention state')
+            self._qsa_verified = True
         injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
         hidden_states = hyper_input + injection.flatten(-2)
 
@@ -283,6 +302,8 @@ class Qwen4ExpTransformerBlock(TransformerBlock):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         config = self.config
+        self.cache_qsa = config.context_parallel_size > 1 and not (config.fp8 or config.fp4) and get_env_args(
+            'QSA_CP_OPTIMIZED', bool, False)
         if config.hc_count is None:
             raise ValueError('Qwen4Exp requires config.hc_count (checkpoint has hc_count=4).')
         if config.hc_count > 1 and self.has_final_layernorm_in_this_stage():

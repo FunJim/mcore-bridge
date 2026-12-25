@@ -166,7 +166,7 @@ def _block_form(indices, layout: _PackedBlockLayout, block_size: int):
             layout.block_last_token.to(torch.int32))
 
 
-def _compact_attention(query, key, value, ids, q_pos, cu, scale, ratio):
+def _compact_attention(query, key, value, ids, q_pos, cu, scale, ratio, recompute=None):
     """Retain the original 64-row query tiles in order, omitting entirely remote tiles."""
     if ids.shape[0] != query.shape[0] or len(q_pos) != ids.shape[0]:
         raise ValueError('Expected one compact selection per local query')
@@ -182,7 +182,8 @@ def _compact_attention(query, key, value, ids, q_pos, cu, scale, ratio):
     sel = compact_bitmap(ids, rows, positions, starts, bases, layout.num_blocks, ratio)
     packed_q = query.new_zeros((len(positions), *query.shape[1:])).index_copy(0, rows, query)
     result = qsa_block_sparse_attention(packed_q, key, value, sel, starts, positions, bases, starts,
-                                        layout.block_first_token.int(), layout.block_last_token.int(), scale, ratio)
+                                        layout.block_first_token.int(), layout.block_last_token.int(), scale, ratio,
+                                        recompute)
     return result.index_select(0, rows)
 
 
@@ -243,8 +244,8 @@ def qsa_sparse_attention(q, k, v, indices, scale, block_size, cu_seqlens=None):
 class QSASparseCoreAttention(torch.nn.Module):
     """Drop-in ``core_attention`` running the QSA sparse triton kernel.
 
-    Selection indices ride in on ``attention_mask`` (int64) so activation recompute and stacked
-    microbatches see the same selection; bool/None masks fall through to the wrapped core_attention.
+    Selection travels in ``attention_mask`` as global token indices or compact local int32
+    block IDs. Bool/None masks fall through to the wrapped core_attention.
 
     Under CP (``cp_comm_type=all_gather``) k/v are gathered and restored to logical order,
     indices are sliced to local query rows, and the gather's backward reduce-scatters dk/dv.
@@ -335,7 +336,8 @@ class QSASparseCoreAttention(torch.nn.Module):
                              f'{key_full.shape[0]} tokens; packed_seq_params do not match this shard.')
         if thd:
             if indices.dtype == torch.int32 and indices.shape[0] == query.shape[0]:
-                return _compact_attention(query, key_full, value_full, indices, q_pos, cu_q, scale, self.block_size)
+                return _compact_attention(query, key_full, value_full, indices, q_pos, cu_q, scale, self.block_size,
+                                          getattr(packed_seq_params, 'qsa_recompute', None))
             local_idx = indices[q_pos]
             out_full = qsa_sparse_attention(
                 *self._scatter_q_to_full(query, key_full, value_full, local_idx, q_pos),

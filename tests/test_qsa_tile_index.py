@@ -279,6 +279,39 @@ def test_cuda_bitpacked_sel_empty_and_all_pad():
 
 
 @requires_cuda
+def test_attention_replay_is_scoped_to_one_checkpoint(monkeypatch):
+    cu = torch.tensor([0, 64, 256], device='cuda')
+    layout = qk._PackedBlockLayout(cu, 4, 'cuda')
+    _, indices = _selection_rows([64, 192], 4)
+    metadata = qk._block_form(indices.cuda(), layout, 4)
+    original = qbs._QSABlockSparseAttn.compute_forward
+    calls = []
+
+    def count(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(qbs._QSABlockSparseAttn, 'compute_forward', staticmethod(count))
+    batches = []
+    for _ in range(2):
+        inputs = [torch.randn(256, heads, 64, device='cuda', dtype=torch.bfloat16) for heads in (2, 1, 1)]
+        state = qbs.QSARecomputeState(indices)
+        expected = qsa_block_sparse_attention(*inputs, *metadata, 0.125, recompute=state)
+        assert state.saved is not None
+        batches.append((inputs, state, expected))
+    for number, (inputs, state, expected) in enumerate(batches):
+        state.verify = number == 0
+        for tensor in inputs:
+            tensor.requires_grad_()
+        actual = qsa_block_sparse_attention(*inputs, *metadata, 0.125, recompute=state)
+        assert torch.equal(actual, expected)
+        assert state.saved is None
+        actual.sum().backward()
+        assert all(torch.isfinite(tensor.grad).all() for tensor in inputs)
+    assert len(calls) == 3
+
+
+@requires_cuda
 def test_local_queries_can_attend_last_global_key_tile():
     q = torch.zeros(64, 2, 64, device='cuda', dtype=torch.bfloat16, requires_grad=True)
     k = torch.zeros(192, 1, 64, device='cuda', dtype=q.dtype, requires_grad=True)

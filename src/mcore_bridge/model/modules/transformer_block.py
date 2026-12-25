@@ -178,10 +178,13 @@ class TransformerBlock(McoreTransformerBlock):
 
         def checkpoint_handler(forward_func):
             """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
+            qsa_cache = {} if getattr(self, 'cache_qsa', False) else None
 
             def wrapped_forward(hidden_states, context, context_mask, padding_mask, *extra_flat):
                 rebuilt = [_checkpoint_unflatten(s, extra_flat) for s in _extra_schemas]
                 extra_kwargs = dict(zip(extra_kwargs_keys, rebuilt))
+                if qsa_cache is not None:
+                    extra_kwargs['qsa_cache'] = qsa_cache
                 return forward_func(
                     hidden_states,
                     _ckpt_attention_mask,
