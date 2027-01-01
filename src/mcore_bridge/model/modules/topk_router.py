@@ -1,6 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 import copy
+import os
 import torch
 from megatron.core import tensor_parallel
 from megatron.core.jit import jit_fuser
@@ -11,16 +12,65 @@ from typing import Optional
 from .router_replay import MaskedRouterReplay
 
 
+def _can_auto_enable_router_fusion(config) -> bool:
+    if os.environ.get('MCORE_BRIDGE_MOE_ROUTER_FUSION', '1').strip().lower() in ('0', 'false', 'no', 'off'):
+        return False
+    if getattr(config, 'moe_router_fusion', False):
+        return False
+    if getattr(config, 'moe_router_enable_vl_bias', False):
+        return False
+    if getattr(config, 'moe_router_load_balancing_type', None) in ('sinkhorn', 'quantile_balancing'):
+        return False
+    if getattr(config, 'enable_router_replay', False) or getattr(config, 'moe_enable_routing_replay', False):
+        return False
+    try:
+        from megatron.core.transformer.moe import moe_utils
+        if not getattr(moe_utils, 'HAVE_TE', False) or getattr(moe_utils, 'fused_topk_with_score_function', None) is None:
+            return False
+        if getattr(config, 'moe_router_score_function', 'softmax') == 'sqrtsoftplus':
+            if not moe_utils.is_te_min_version('2.13.0'):
+                return False
+    except Exception:
+        return False
+    return True
+
+
+def _can_auto_enable_aux_loss_fusion(config) -> bool:
+    if os.environ.get('MCORE_BRIDGE_MOE_ROUTER_FUSION', '1').strip().lower() in ('0', 'false', 'no', 'off'):
+        return False
+    if getattr(config, 'moe_router_aux_loss_fusion', False):
+        return False
+    try:
+        from megatron.core.transformer.moe import moe_utils
+        if (not getattr(moe_utils, 'HAVE_TE', False)
+                or getattr(moe_utils, 'fused_compute_score_for_moe_aux_loss', None) is None
+                or getattr(moe_utils, 'fused_moe_aux_loss', None) is None):
+            return False
+        if getattr(config, 'moe_router_score_function', 'softmax') == 'sqrtsoftplus':
+            if not moe_utils.is_te_min_version('2.13.0'):
+                return False
+    except Exception:
+        return False
+    return True
+
+
 class TopKRouter(McoreTopKRouter):
     """mcore-bridge router extensions kept outside the vendored Megatron-LM tree."""
 
     def __init__(self, config, *args, **kwargs):
         enable_vl_bias = getattr(config, 'moe_router_enable_vl_bias', False)
-        if enable_vl_bias:
-            # The fused TE route accepts one shared correction vector, while VL routing
-            # selects a correction vector per token. Keep this override local to the router.
+        enable_router_fusion = (not enable_vl_bias) and _can_auto_enable_router_fusion(config)
+        enable_aux_fusion = _can_auto_enable_aux_loss_fusion(config)
+        if enable_vl_bias or enable_router_fusion or enable_aux_fusion:
             config = copy.copy(config)
-            config.moe_router_fusion = False
+            if enable_vl_bias:
+                # The fused TE route accepts one shared correction vector, while VL routing
+                # selects a correction vector per token. Keep this override local to the router.
+                config.moe_router_fusion = False
+            elif enable_router_fusion:
+                config.moe_router_fusion = True
+            if enable_aux_fusion:
+                config.moe_router_aux_loss_fusion = True
         super().__init__(config, *args, **kwargs)
 
         # Stay compatible with a future Megatron version that grows native VL routing.
