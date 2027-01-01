@@ -289,13 +289,25 @@ class TransformerLayer(McoreTransformerLayer):
             """
             mscale = self.config.attention_scaling
             rot_dim = freqs.shape[-1]
-
-            # ideally t_pass is empty so rotary pos embedding is applied to all tensor t
-            t, t_pass = t[..., :rot_dim], t[..., rot_dim:]
             if multi_latent_attention is None:
                 multi_latent_attention = self.config.multi_latent_attention
             if mla_rotary_interleaved is None:
                 mla_rotary_interleaved = multi_latent_attention
+
+            if not mla_rotary_interleaved:
+                from .kernels.rope_kernels import fused_partial_rope
+                fused_out = fused_partial_rope(
+                    t,
+                    freqs,
+                    mscale=mscale,
+                    inverse=inverse,
+                    rotary_interleaved=rotary_interleaved,
+                )
+                if fused_out is not None:
+                    return fused_out
+
+            # ideally t_pass is empty so rotary pos embedding is applied to all tensor t
+            t, t_pass = t[..., :rot_dim], t[..., rot_dim:]
             if mla_rotary_interleaved:
                 x1 = t[..., 0::2]
                 x2 = t[..., 1::2]

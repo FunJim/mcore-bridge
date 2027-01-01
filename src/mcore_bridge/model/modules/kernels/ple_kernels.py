@@ -300,6 +300,102 @@ if HAVE_TRITON:
         tl.store(out_ptr + t * W + offs, (gt + silu).to(out_ptr.dtype.element_ty), mask=mask)
 
     @triton.jit(do_not_specialize=['T', 'W'])
+    def _ple_conv_bwd_tiled_kernel(
+        dout_ptr,  # incoming grad [T, W]
+        conv_ptr,  # fp32 [T, W] pre-SiLU
+        normed_ptr,  # fp32 [T, W]
+        convw_ptr,  # [W, K]
+        segstart_ptr,
+        segend_ptr,  # int32 [T] (exclusive)
+        dnormed_ptr,  # fp32 out [T, W]
+        partial_dconvw_ptr,  # fp32 out [num_t_blocks, W, K] (zero atomics!)
+        dgated_add_ptr,  # fp32 out [T, W] (dout passthrough for the residual)
+        T,
+        W,
+        K: tl.constexpr,
+        DIL: tl.constexpr,
+        BLOCK_T: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+    ):
+        tb = tl.program_id(0).to(tl.int64)
+        wb = tl.program_id(1).to(tl.int64)
+        t_start = tb * BLOCK_T
+        t_end = tl.minimum(t_start + BLOCK_T, T)
+        offs = wb * BLOCK_W + tl.arange(0, BLOCK_W)
+        mask = offs < W
+
+        # Accumulate dconvw in registers across BLOCK_T tokens (eliminates 65K-way atomic contention).
+        # Support arbitrary K via flat buffer [K, BLOCK_W] or unrolled static K<=8:
+        w0 = tl.load(convw_ptr + offs * K + 0, mask=mask & (0 < K), other=0.0).to(tl.float32)
+        w1 = tl.load(convw_ptr + offs * K + 1, mask=mask & (1 < K), other=0.0).to(tl.float32)
+        w2 = tl.load(convw_ptr + offs * K + 2, mask=mask & (2 < K), other=0.0).to(tl.float32)
+        w3 = tl.load(convw_ptr + offs * K + 3, mask=mask & (3 < K), other=0.0).to(tl.float32)
+
+        dw0 = tl.zeros([BLOCK_W], dtype=tl.float32)
+        dw1 = tl.zeros([BLOCK_W], dtype=tl.float32)
+        dw2 = tl.zeros([BLOCK_W], dtype=tl.float32)
+        dw3 = tl.zeros([BLOCK_W], dtype=tl.float32)
+
+        for t in range(t_start, t_end):
+            seg_lo = tl.load(segstart_ptr + t)
+            seg_hi = tl.load(segend_ptr + t)
+            row_off = t * W + offs
+
+            do = tl.load(dout_ptr + row_off, mask=mask, other=0.0).to(tl.float32)
+            tl.store(dgated_add_ptr + row_off, do, mask=mask)
+
+            cv = tl.load(conv_ptr + row_off, mask=mask, other=0.0)
+            sig = tl.sigmoid(cv)
+            dconv = do * sig * (1.0 + cv * (1.0 - sig))
+
+            if K > 0:
+                src0 = t - (K - 1) * DIL
+                if src0 >= 0:
+                    ok0 = src0 >= seg_lo
+                    x0 = tl.load(normed_ptr + src0 * W + offs, mask=mask & ok0, other=0.0)
+                    dw0 += tl.where(ok0, dconv * x0, 0.0)
+            if K > 1:
+                src1 = t - (K - 2) * DIL
+                if src1 >= 0:
+                    ok1 = src1 >= seg_lo
+                    x1 = tl.load(normed_ptr + src1 * W + offs, mask=mask & ok1, other=0.0)
+                    dw1 += tl.where(ok1, dconv * x1, 0.0)
+            if K > 2:
+                src2 = t - (K - 3) * DIL
+                if src2 >= 0:
+                    ok2 = src2 >= seg_lo
+                    x2 = tl.load(normed_ptr + src2 * W + offs, mask=mask & ok2, other=0.0)
+                    dw2 += tl.where(ok2, dconv * x2, 0.0)
+            if K > 3:
+                src3 = t - (K - 4) * DIL
+                if src3 >= 0:
+                    ok3 = src3 >= seg_lo
+                    x3 = tl.load(normed_ptr + src3 * W + offs, mask=mask & ok3, other=0.0)
+                    dw3 += tl.where(ok3, dconv * x3, 0.0)
+
+            acc = tl.zeros([BLOCK_W], dtype=tl.float32)
+            for j in tl.static_range(K):
+                dst = t + (K - 1 - j) * DIL
+                wgt = w0 if j == 0 else (w1 if j == 1 else (w2 if j == 2 else w3))
+                if dst < T:
+                    ok = dst < seg_hi
+                    do2 = tl.load(dout_ptr + dst * W + offs, mask=mask & ok, other=0.0).to(tl.float32)
+                    cv2 = tl.load(conv_ptr + dst * W + offs, mask=mask & ok, other=0.0)
+                    sig2 = tl.sigmoid(cv2)
+                    acc += wgt * do2 * sig2 * (1.0 + cv2 * (1.0 - sig2))
+            tl.store(dnormed_ptr + row_off, acc, mask=mask)
+
+        p_base = tb * W * K
+        if K > 0:
+            tl.store(partial_dconvw_ptr + p_base + offs * K + 0, dw0, mask=mask)
+        if K > 1:
+            tl.store(partial_dconvw_ptr + p_base + offs * K + 1, dw1, mask=mask)
+        if K > 2:
+            tl.store(partial_dconvw_ptr + p_base + offs * K + 2, dw2, mask=mask)
+        if K > 3:
+            tl.store(partial_dconvw_ptr + p_base + offs * K + 3, dw3, mask=mask)
+
+    @triton.jit(do_not_specialize=['T', 'W'])
     def _ple_conv_bwd_kernel(
         dout_ptr,  # incoming grad [T, W]
         conv_ptr,  # fp32 [T, W] pre-SiLU
@@ -454,11 +550,13 @@ if HAVE_TRITON:
                 _ple_norm_fwd_kernel[(T * n, )](gated, wc, normed, _rc, T, N=n, C=C, EPS=eps, BLOCK_C=block_c)
 
             dnormed = torch.empty(T, W, dtype=torch.float32, device=dev)
-            dconvw = torch.zeros(W, Kk, dtype=torch.float32, device=dev)
             dgated = torch.empty(T, W, dtype=torch.float32, device=dev)
             BW = 256
-            if T > 0:
-                _ple_conv_bwd_kernel[(T, triton.cdiv(W, BW))](
+            if T > 0 and Kk <= 4:
+                BT = 256
+                num_tb = triton.cdiv(T, BT)
+                partial_dconvw = torch.empty((num_tb, W, Kk), dtype=torch.float32, device=dev)
+                _ple_conv_bwd_tiled_kernel[(num_tb, triton.cdiv(W, BW))](
                     dout,
                     conv_pre,
                     normed,
@@ -466,13 +564,36 @@ if HAVE_TRITON:
                     seg_lo,
                     seg_hi,
                     dnormed,
-                    dconvw,
+                    partial_dconvw,
                     dgated,
                     T,
                     W,
                     K=Kk,
                     DIL=dilation,
-                    BLOCK_W=BW)
+                    BLOCK_T=BT,
+                    BLOCK_W=BW,
+                    num_warps=4,
+                )
+                dconvw = partial_dconvw.sum(dim=0)
+                del partial_dconvw
+            else:
+                dconvw = torch.zeros(W, Kk, dtype=torch.float32, device=dev)
+                if T > 0:
+                    _ple_conv_bwd_kernel[(T, triton.cdiv(W, BW))](
+                        dout,
+                        conv_pre,
+                        normed,
+                        convw2d,
+                        seg_lo,
+                        seg_hi,
+                        dnormed,
+                        dconvw,
+                        dgated,
+                        T,
+                        W,
+                        K=Kk,
+                        DIL=dilation,
+                        BLOCK_W=BW)
 
             # The convolution backward has consumed the recomputed norm output.
             del normed

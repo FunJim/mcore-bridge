@@ -20,9 +20,13 @@ def _use_hc_fused_kernel() -> bool:
     return _HAVE_TRITON and os.environ.get('QWEN4_HC_FUSED', '1') not in ('0', 'false', 'False')
 
 
+def _use_hc_v2_kernel() -> bool:
+    return _use_hc_fused_kernel() and os.environ.get('MCORE_BRIDGE_HC_V2', '1') not in ('0', 'false', 'False')
+
+
 if _HAVE_TRITON:
 
-    @triton.jit
+    @triton.jit(do_not_specialize=['N'])
     def _grouped_rmsnorm_fwd_kernel(
         X,
         W,
@@ -51,7 +55,7 @@ if _HAVE_TRITON:
         tl.store(INV_RMS + n * tl.num_programs(1) + g, inv_rms)
         tl.store(Y + n * stride_yn + g * stride_yg + offs_d, y.to(x_val.dtype), mask=mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=['N'])
     def _grouped_rmsnorm_bwd_kernel(
         X,
         W,
@@ -98,7 +102,7 @@ if _HAVE_TRITON:
 
         tl.store(PARTIAL_DW + (pid_b * HC_COUNT + g) * G + offs_d, dw_acc, mask=mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=['N'])
     def _inject_grouped_rmsnorm_fwd_kernel(
         HI,
         SB,
@@ -143,7 +147,7 @@ if _HAVE_TRITON:
         tl.store(INV_RMS + n * HC_COUNT + g, inv_rms)
         tl.store(Y + n * stride_yn + g * stride_yg + offs_d, y.to(hi_val.dtype), mask=mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=['N'])
     def _inject_grouped_rmsnorm_bwd_hc4_kernel(
         NEW_HI,
         SB,
@@ -274,7 +278,7 @@ if _HAVE_TRITON:
         tl.store(PARTIAL_DW + (base + 2) * G + offs_d, dw2, mask=mask)
         tl.store(PARTIAL_DW + (base + 3) * G + offs_d, dw3, mask=mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=['N'])
     def _inject_grouped_rmsnorm_bwd_generic_kernel(
         NEW_HI,
         SB,
@@ -338,7 +342,7 @@ if _HAVE_TRITON:
 
         tl.store(PARTIAL_DW + (pid_b * HC_COUNT + g) * G + offs_d, dw_acc, mask=mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=['N'])
     def _residual_inject_fwd_kernel(
         HI,
         SB,
@@ -368,7 +372,7 @@ if _HAVE_TRITON:
             out = (hi_val.to(tl.float32) + inj.to(tl.float32)).to(hi_val.dtype)
             tl.store(OUT + n * stride_on + g * stride_og + offs_d, out, mask=mask)
 
-    @triton.jit
+    @triton.jit(do_not_specialize=['N'])
     def _residual_inject_bwd_kernel(
         DOUT,
         SB,
@@ -401,6 +405,114 @@ if _HAVE_TRITON:
             dsb_acc += dof * iw_val
             tl.store(DIW + n * stride_diwn + g, tl.sum(dof * sbf, axis=0).to(iw_raw.dtype))
         tl.store(DSB + n * stride_dsbn + offs_d, dsb_acc.to(sb_raw.dtype), mask=mask)
+
+    @triton.jit(do_not_specialize=['N'])
+    def _hc_scaled_silu_fwd_kernel(X, OUT, N, inv_hc, BLOCK: tl.constexpr):
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        m = offs < N
+        x = tl.load(X + offs, mask=m, other=0.0).to(tl.float32)
+        z = x * inv_hc
+        y = z * tl.sigmoid(z)
+        tl.store(OUT + offs, y.to(OUT.dtype.element_ty), mask=m)
+
+    @triton.jit(do_not_specialize=['N'])
+    def _hc_scaled_silu_bwd_kernel(X, DOUT, DX, N, inv_hc, BLOCK: tl.constexpr):
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        m = offs < N
+        x = tl.load(X + offs, mask=m, other=0.0).to(tl.float32)
+        dy = tl.load(DOUT + offs, mask=m, other=0.0).to(tl.float32)
+        z = x * inv_hc
+        s = tl.sigmoid(z)
+        dx = dy * inv_hc * s * (1.0 + z * (1.0 - s))
+        tl.store(DX + offs, dx.to(DX.dtype.element_ty), mask=m)
+
+    @triton.jit(do_not_specialize=['N'])
+    def _hc_scaled_sigmoid2_fwd_kernel(X, OUT, N, inv_hc, BLOCK: tl.constexpr):
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        m = offs < N
+        x = tl.load(X + offs, mask=m, other=0.0).to(tl.float32)
+        y = 2.0 * tl.sigmoid(x * inv_hc)
+        tl.store(OUT + offs, y.to(OUT.dtype.element_ty), mask=m)
+
+    @triton.jit(do_not_specialize=['N'])
+    def _hc_scaled_sigmoid2_bwd_kernel(Y, DOUT, DX, N, inv_hc, BLOCK: tl.constexpr):
+        pid = tl.program_id(0).to(tl.int64)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        m = offs < N
+        y = tl.load(Y + offs, mask=m, other=0.0).to(tl.float32)
+        dy = tl.load(DOUT + offs, mask=m, other=0.0).to(tl.float32)
+        s = 0.5 * y
+        dx = dy * (2.0 * inv_hc) * s * (1.0 - s)
+        tl.store(DX + offs, dx.to(DX.dtype.element_ty), mask=m)
+
+    @triton.jit(do_not_specialize=['N'])
+    def _hc_sigmoid_mix_mean_fwd_kernel(
+        UP,
+        HN,
+        OUT,
+        stride_upn,
+        stride_upg,
+        stride_hnn,
+        stride_hng,
+        stride_on,
+        N,
+        G,
+        inv_hc,
+        HC_COUNT: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        n = tl.program_id(0).to(tl.int64)
+        if n >= N:
+            return
+        offs = tl.arange(0, BLOCK_G)
+        mask = offs < G
+        acc = tl.zeros((BLOCK_G, ), dtype=tl.float32)
+        for g in tl.static_range(HC_COUNT):
+            u = tl.load(UP + n * stride_upn + g * stride_upg + offs, mask=mask, other=0.0).to(tl.float32)
+            h = tl.load(HN + n * stride_hnn + g * stride_hng + offs, mask=mask, other=0.0).to(tl.float32)
+            w = tl.sigmoid(u).to(OUT.dtype.element_ty).to(tl.float32)
+            acc += (w * h).to(OUT.dtype.element_ty).to(tl.float32)
+        tl.store(OUT + n * stride_on + offs, (acc * inv_hc).to(OUT.dtype.element_ty), mask=mask)
+
+    @triton.jit(do_not_specialize=['N'])
+    def _hc_sigmoid_mix_mean_bwd_kernel(
+        UP,
+        HN,
+        DOUT,
+        DUP,
+        DHN,
+        stride_upn,
+        stride_upg,
+        stride_hnn,
+        stride_hng,
+        stride_don,
+        stride_dupn,
+        stride_dupg,
+        stride_dhnn,
+        stride_dhng,
+        N,
+        G,
+        inv_hc,
+        HC_COUNT: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        n = tl.program_id(0).to(tl.int64)
+        if n >= N:
+            return
+        offs = tl.arange(0, BLOCK_G)
+        mask = offs < G
+        dy = tl.load(DOUT + n * stride_don + offs, mask=mask, other=0.0).to(tl.float32) * inv_hc
+        for g in tl.static_range(HC_COUNT):
+            u = tl.load(UP + n * stride_upn + g * stride_upg + offs, mask=mask, other=0.0).to(tl.float32)
+            h = tl.load(HN + n * stride_hnn + g * stride_hng + offs, mask=mask, other=0.0).to(tl.float32)
+            w = tl.sigmoid(u)
+            dh = (dy * w).to(DHN.dtype.element_ty)
+            du = (dy * h * w * (1.0 - w)).to(DUP.dtype.element_ty)
+            tl.store(DHN + n * stride_dhnn + g * stride_dhng + offs, dh, mask=mask)
+            tl.store(DUP + n * stride_dupn + g * stride_dupg + offs, du, mask=mask)
 
 
 class _FusedGroupedRMSNormFn(torch.autograd.Function):
@@ -778,18 +890,160 @@ class Qwen4ExpTextGroupedRMSNorm(nn.Module):
         return f'{tuple(self.weight.shape)}, eps={self.eps}'
 
 
+class _HCScaledSiLUFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, hc_count: int):
+        x_c = x.contiguous()
+        out = torch.empty_like(x_c)
+        n = x_c.numel()
+        inv_hc = 1.0 / float(hc_count)
+        if n > 0:
+            BLOCK = 1024
+            _hc_scaled_silu_fwd_kernel[(triton.cdiv(n, BLOCK), )](x_c, out, n, inv_hc, BLOCK=BLOCK, num_warps=4)
+        ctx.save_for_backward(x_c)
+        ctx.inv_hc = inv_hc
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (x_c,) = ctx.saved_tensors
+        dy = grad_out.contiguous()
+        dx = torch.empty_like(x_c)
+        n = x_c.numel()
+        if n > 0:
+            BLOCK = 1024
+            _hc_scaled_silu_bwd_kernel[(triton.cdiv(n, BLOCK), )](x_c, dy, dx, n, ctx.inv_hc, BLOCK=BLOCK, num_warps=4)
+        return dx, None
+
+
+class _HCScaledSigmoid2Fn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, hc_count: int):
+        x_c = x.contiguous()
+        out = torch.empty_like(x_c)
+        n = x_c.numel()
+        inv_hc = 1.0 / float(hc_count)
+        if n > 0:
+            BLOCK = 1024
+            _hc_scaled_sigmoid2_fwd_kernel[(triton.cdiv(n, BLOCK), )](x_c, out, n, inv_hc, BLOCK=BLOCK, num_warps=4)
+        ctx.save_for_backward(out)
+        ctx.inv_hc = inv_hc
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (y_c,) = ctx.saved_tensors
+        dy = grad_out.contiguous()
+        dx = torch.empty_like(y_c)
+        n = y_c.numel()
+        if n > 0:
+            BLOCK = 1024
+            _hc_scaled_sigmoid2_bwd_kernel[(triton.cdiv(n, BLOCK), )](
+                y_c, dy, dx, n, ctx.inv_hc, BLOCK=BLOCK, num_warps=4
+            )
+        return dx, None
+
+
+class _HCSigmoidMixMeanFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, up_out: torch.Tensor, hi_normed: torch.Tensor, hc_count: int, hidden_size: int):
+        orig_shape = up_out.shape
+        out_shape = (*orig_shape[:-1], hidden_size)
+        N = up_out.numel() // (hc_count * hidden_size)
+        up_3d = up_out.contiguous().view(N, hc_count, hidden_size)
+        hn_3d = hi_normed.contiguous().view(N, hc_count, hidden_size)
+        out_2d = torch.empty((N, hidden_size), device=up_out.device, dtype=up_out.dtype)
+        inv_hc = 1.0 / float(hc_count)
+        if N > 0:
+            block_g = triton.next_power_of_2(hidden_size)
+            num_warps = 8 if block_g >= 2048 else 4
+            _hc_sigmoid_mix_mean_fwd_kernel[(N, )](
+                up_3d,
+                hn_3d,
+                out_2d,
+                up_3d.stride(0),
+                up_3d.stride(1),
+                hn_3d.stride(0),
+                hn_3d.stride(1),
+                out_2d.stride(0),
+                N,
+                hidden_size,
+                inv_hc,
+                HC_COUNT=hc_count,
+                BLOCK_G=block_g,
+                num_warps=num_warps,
+            )
+        ctx.save_for_backward(up_3d, hn_3d)
+        ctx.meta = (orig_shape, hc_count, hidden_size, inv_hc)
+        return out_2d.view(out_shape)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        up_3d, hn_3d = ctx.saved_tensors
+        orig_shape, hc_count, hidden_size, inv_hc = ctx.meta
+        N = up_3d.shape[0]
+        dy_2d = grad_out.contiguous().view(N, hidden_size)
+        dup_3d = torch.empty_like(up_3d)
+        dhn_3d = torch.empty_like(hn_3d)
+        if N > 0:
+            block_g = triton.next_power_of_2(hidden_size)
+            num_warps = 8 if block_g >= 2048 else 4
+            _hc_sigmoid_mix_mean_bwd_kernel[(N, )](
+                up_3d,
+                hn_3d,
+                dy_2d,
+                dup_3d,
+                dhn_3d,
+                up_3d.stride(0),
+                up_3d.stride(1),
+                hn_3d.stride(0),
+                hn_3d.stride(1),
+                dy_2d.stride(0),
+                dup_3d.stride(0),
+                dup_3d.stride(1),
+                dhn_3d.stride(0),
+                dhn_3d.stride(1),
+                N,
+                hidden_size,
+                inv_hc,
+                HC_COUNT=hc_count,
+                BLOCK_G=block_g,
+                num_warps=num_warps,
+            )
+        return dup_3d.view(orig_shape), dhn_3d.view(orig_shape), None, None
+
+
 @torch.compile
-def _mix_elementwise(down_out: torch.Tensor, hc_count: int) -> torch.Tensor:
-    """silu(down/hc) -- the pre-up-projection half of the gate chain."""
+def _mix_elementwise_compiled(down_out: torch.Tensor, hc_count: int) -> torch.Tensor:
     return F.silu(down_out / hc_count)
 
 
 @torch.compile
+def _mix_and_reduce_compiled(up_out: torch.Tensor, hyper_input_normed: torch.Tensor, hc_count: int,
+                             hidden_size: int) -> torch.Tensor:
+    w = torch.sigmoid(up_out).unflatten(-1, (hc_count, hidden_size))
+    return (w * hyper_input_normed.unflatten(-1, (hc_count, hidden_size))).mean(dim=-2)
+
+
+def _mix_elementwise(down_out: torch.Tensor, hc_count: int) -> torch.Tensor:
+    """silu(down/hc) -- the pre-up-projection half of the gate chain."""
+    if _use_hc_v2_kernel() and down_out.is_cuda:
+        return _HCScaledSiLUFn.apply(down_out, hc_count)
+    return _mix_elementwise_compiled(down_out, hc_count)
+
+
 def _mix_and_reduce(up_out: torch.Tensor, hyper_input_normed: torch.Tensor, hc_count: int,
                     hidden_size: int) -> torch.Tensor:
     """sigmoid -> unflatten -> multiply -> mean, the post-up-projection half."""
-    w = torch.sigmoid(up_out).unflatten(-1, (hc_count, hidden_size))
-    return (w * hyper_input_normed.unflatten(-1, (hc_count, hidden_size))).mean(dim=-2)
+    if _use_hc_v2_kernel() and up_out.is_cuda and hyper_input_normed.is_cuda and hidden_size <= 8192:
+        return _HCSigmoidMixMeanFn.apply(up_out, hyper_input_normed, hc_count, hidden_size)
+    return _mix_and_reduce_compiled(up_out, hyper_input_normed, hc_count, hidden_size)
+
+
+def _block_inject_act(logits: torch.Tensor, hc_count: int) -> torch.Tensor:
+    if _use_hc_v2_kernel() and logits.is_cuda:
+        return _HCScaledSigmoid2Fn.apply(logits, hc_count)
+    return 2 * torch.sigmoid(logits / hc_count)
 
 
 class Qwen4ExpTextGatedResidual(nn.Module):
@@ -837,5 +1091,5 @@ class Qwen4ExpTextGatedResidual(nn.Module):
         mixed_input = _mix_and_reduce(input_mix_weight, hyper_input_normed, self.hc_count, self.hidden_size)
         if self.block_inject_weight is None:
             return mixed_input
-        injection_weights = 2 * torch.sigmoid(self.block_inject_weight(hyper_input_normed)[0] / self.hc_count)
+        injection_weights = _block_inject_act(self.block_inject_weight(hyper_input_normed)[0], self.hc_count)
         return mixed_input, hyper_input, injection_weights
