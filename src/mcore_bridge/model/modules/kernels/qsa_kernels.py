@@ -184,32 +184,82 @@ def _try_token_indices_to_global_blocks(indices: torch.Tensor, layout: _PackedBl
     W = K // block_size
     grouped = indices.contiguous().view(T, W, block_size)
     col0 = grouped[:, :, 0]
-    valid = grouped >= 0
     col0_valid = col0 >= 0
-    if bool((valid & ~col0_valid.unsqueeze(-1)).any()):
-        return None
     tok_base = layout.token_start.unsqueeze(1)
-    if bool((col0_valid & (((col0 - tok_base) % block_size) != 0)).any()):
-        return None
-    offs = torch.arange(block_size, device=indices.device, dtype=indices.dtype)
-    if bool((valid & ((grouped - col0.unsqueeze(-1)) != offs)).any()):
-        return None
+    if get_env_args('QSA_DEBUG_CHECKS', bool, False):
+        valid = grouped >= 0
+        if bool((valid & ~col0_valid.unsqueeze(-1)).any()):
+            return None
+        if bool((col0_valid & (((col0 - tok_base) % block_size) != 0)).any()):
+            return None
+        offs = torch.arange(block_size, device=indices.device, dtype=indices.dtype)
+        if bool((valid & ((grouped - col0.unsqueeze(-1)) != offs)).any()):
+            return None
     blk_base = layout.token_block_start.unsqueeze(1)
     g_blks = torch.where(col0_valid, blk_base + (col0 - tok_base) // block_size, -1).to(torch.int32)
     return g_blks
 
 
-def _compact_attention(query, key, value, ids, q_pos, cu, scale, ratio, recompute=None):
+def _get_or_build_qsa_cp_thd_cache(packed_seq_params, total_kv: int, cp_size: int, cp_rank: int,
+                                   block_size: int, device):
+    """Build and cache ``(cu_q, q_pos, kv_reorder, layout, q_pos_i, starts, bases, bf_i, bl_i)``
+    once per microbatch on ``packed_seq_params``, shared across all QSA layers and recomputes.
+    Eliminates redundant 262K ``argsort`` + ``_PackedBlockLayout`` rebuilds and D2H syncs.
+    """
+    if packed_seq_params is not None:
+        cu_src = getattr(packed_seq_params, 'cu_seqlens_q_padded', None)
+        if cu_src is None:
+            cu_src = getattr(packed_seq_params, 'cu_seqlens_q', None)
+        if cu_src is not None:
+            cache_key = (
+                id(cu_src),
+                int(cu_src.data_ptr()),
+                int(getattr(cu_src, '_version', 0)),
+                int(total_kv),
+                int(cp_size),
+                int(cp_rank),
+                int(block_size),
+                str(device),
+            )
+            cached = getattr(packed_seq_params, '_qsa_cp_thd_cache', None)
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+
+    cu_q = _packed_cu_seqlens(packed_seq_params, total_kv)
+    q_pos = _cp_query_global_positions_thd(cu_q, cp_size, cp_rank, device)
+    gathered_pos = torch.cat([_cp_query_global_positions_thd(cu_q, cp_size, r, device) for r in range(cp_size)])
+    kv_reorder = torch.argsort(gathered_pos)
+    layout = _PackedBlockLayout(cu_q, block_size, device)
+    q_pos_i = q_pos.to(device=device, dtype=torch.int32)
+    starts = layout.token_start[q_pos].to(torch.int32)
+    bases = layout.token_block_start[q_pos].to(torch.int32)
+    bf_i = layout.block_first_token.to(torch.int32)
+    bl_i = layout.block_last_token.to(torch.int32)
+    bundle = (cu_q, q_pos, kv_reorder, layout, q_pos_i, starts, bases, bf_i, bl_i)
+    if packed_seq_params is not None and cu_src is not None:
+        try:
+            packed_seq_params._qsa_cp_thd_cache = (cache_key, bundle)
+        except Exception:
+            pass
+    return bundle
+
+
+def _compact_attention(query, key, value, ids, q_pos, cu, scale, ratio, recompute=None, cached_bundle=None):
     """Retain the original 64-row query tiles in order, omitting entirely remote tiles."""
     if ids.shape[0] != query.shape[0] or len(q_pos) != ids.shape[0]:
         raise ValueError('Expected one compact selection per local query')
     total = key.shape[0]
     device = query.device
-    layout = _PackedBlockLayout(cu, ratio, device)
-    if use_qsa_direct_block_kernel() and query.is_cuda and ratio <= 16 and (ratio & (ratio - 1)) == 0:
+    if cached_bundle is not None:
+        _, _, _, layout, q_pos_i, starts, bases, bf_i, bl_i = cached_bundle
+    else:
+        layout = _PackedBlockLayout(cu, ratio, device)
         q_pos_i = q_pos.to(device=device, dtype=torch.int32)
         starts = layout.token_start[q_pos].to(torch.int32)
         bases = layout.token_block_start[q_pos].to(torch.int32)
+        bf_i = layout.block_first_token.to(torch.int32)
+        bl_i = layout.block_last_token.to(torch.int32)
+    if use_qsa_direct_block_kernel() and query.is_cuda and ratio <= 16 and (ratio & (ratio - 1)) == 0:
         g_blks = build_compact_global_blocks(ids, starts, q_pos_i, bases, layout.num_blocks, ratio)
         return qsa_direct_block_attention(
             query,
@@ -218,8 +268,8 @@ def _compact_attention(query, key, value, ids, q_pos, cu, scale, ratio, recomput
             g_blks,
             starts,
             q_pos_i,
-            layout.block_first_token.to(torch.int32),
-            layout.block_last_token.to(torch.int32),
+            bf_i,
+            bl_i,
             scale,
             ratio,
             recompute,
@@ -373,17 +423,20 @@ class QSASparseCoreAttention(torch.nn.Module):
         cp_rank = mpu.get_context_parallel_rank()
         device = query.device
         thd = query.dim() == 3
+        cached_bundle = None
         if thd:
             # the gathered k/v live in the padded pack space, so the query
             # positions must come from the padded cu as well
+            total_kv = key.shape[0] * cp_size
             if cu_q is None:
-                # the gathered length is the local shard times the group size
-                cu_q = _packed_cu_seqlens(packed_seq_params, key.shape[0] * cp_size)
-            q_pos = _cp_query_global_positions_thd(cu_q, cp_size, cp_rank, device)
-            # rank-major gathered positions -> permutation back to global packed
-            # order (same construction as mcore DSA's packed kv reorder)
-            gathered_pos = torch.cat([_cp_query_global_positions_thd(cu_q, cp_size, r, device) for r in range(cp_size)])
-            kv_reorder = torch.argsort(gathered_pos)
+                cached_bundle = _get_or_build_qsa_cp_thd_cache(
+                    packed_seq_params, total_kv, cp_size, cp_rank, self.block_size, device
+                )
+                cu_q, q_pos, kv_reorder = cached_bundle[0], cached_bundle[1], cached_bundle[2]
+            else:
+                q_pos = _cp_query_global_positions_thd(cu_q, cp_size, cp_rank, device)
+                gathered_pos = torch.cat([_cp_query_global_positions_thd(cu_q, cp_size, r, device) for r in range(cp_size)])
+                kv_reorder = torch.argsort(gathered_pos)
         else:
             sq, b = query.shape[0], query.shape[1]
             q_pos = _cp_query_global_positions(sq * cp_size, cp_size, cp_rank, device)
@@ -399,13 +452,14 @@ class QSASparseCoreAttention(torch.nn.Module):
 
         key_full = _gather_full(key)
         value_full = _gather_full(value)
-        if thd and int(cu_q[-1]) != key_full.shape[0]:
+        if thd and cached_bundle is None and int(cu_q[-1]) != key_full.shape[0]:
             raise ValueError(f'QSA thd CP: cu_seqlens ends at {int(cu_q[-1])} but the gathered keys have '
                              f'{key_full.shape[0]} tokens; packed_seq_params do not match this shard.')
         if thd:
             if indices.dtype == torch.int32 and indices.shape[0] == query.shape[0]:
                 return _compact_attention(query, key_full, value_full, indices, q_pos, cu_q, scale, self.block_size,
-                                          getattr(packed_seq_params, 'qsa_recompute', None))
+                                          getattr(packed_seq_params, 'qsa_recompute', None),
+                                          cached_bundle=cached_bundle)
             local_idx = indices[q_pos]
             out_full = qsa_sparse_attention(
                 *self._scatter_q_to_full(query, key_full, value_full, local_idx, q_pos),
