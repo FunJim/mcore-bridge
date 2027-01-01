@@ -29,6 +29,7 @@ from mcore_bridge.utils.megatron_utils import reconstruct_tensor_cp
 from ..modules import (QSA_SPARSE_KERNEL_ENV, GatedDeltaNet, QSAIndexer, QSASparseCoreAttention,
                        Qwen4ExpTextGatedResidual, Qwen4ExpTextPLELayer, TransformerBlock, TransformerLayer,
                        qsa_sparse_supported, use_qsa_sparse_kernel)
+from ..modules.hyper_connection_gated import fused_residual_inject
 from ..modules.kernels.qsa_block_sparse_attn import QSARecomputeState
 from ..modules.ple import Qwen4ExpTextNGramEmbedding
 from ..mtp import MultiTokenPredictionLayer
@@ -128,16 +129,13 @@ class Qwen4ExpLayer(TransformerLayer):
             if state.saved is not None:
                 raise RuntimeError('QSA recomputation did not consume the saved attention state')
             self._qsa_verified = True
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
-
-        # mlp sub-block
-        hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
+        # Fused attention residual injection + mlp_hyper_connection GroupedRMSNorm
+        hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(
+            hyper_input, residual_inject=(hidden_states, injection_weights))
         hidden_states = self.mlp(hidden_states)
         if isinstance(hidden_states, tuple):
             hidden_states = hidden_states[0]
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = fused_residual_inject(hyper_input, hidden_states, injection_weights)
         return hidden_states, None
 
     @contextmanager
