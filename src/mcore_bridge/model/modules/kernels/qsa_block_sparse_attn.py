@@ -11,11 +11,16 @@ inclusive key range, sequence start .. query position) removes the extra tokens.
 
 from __future__ import annotations
 
+import os
 import torch
 import triton
 import triton.language as tl
 from dataclasses import dataclass
 from torch import Tensor
+
+
+def use_qsa_direct_block_kernel() -> bool:
+    return os.environ.get('QSA_DIRECT_BLOCK_KERNEL', '1') not in ('0', 'false', 'False')
 
 
 @triton.jit
@@ -828,3 +833,681 @@ def qsa_sparse_attention_from_indices(q: Tensor,
     block_first = torch.arange(sel.shape[1], dtype=torch.int32, device=q.device) * block_size
     block_last = (block_first + block_size).clamp_max(T) - 1
     return qsa_block_sparse_attention(q, k, v, sel, lo, hi, zeros, zeros, block_first, block_last, scale, block_size)
+
+
+# ---------------------------------------------------------------------------
+# Direct 4-token block-gather QSA sparse attention (GQA-packed FWD/dQ +
+# Split-Q Block-CSR dK/dV). Preserves exact block/causal semantics and
+# QSARecomputeState bit-exact verification while eliminating O(T * S/BK)
+# dense tile scans and bitpacked selection bitmaps.
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _qsa_build_compact_gblks_kernel(
+    IDS,
+    LO,
+    HI,
+    BLKBASE,
+    GBLKS,
+    stride_id,
+    stride_g,
+    T,
+    K_BLK,
+    NB,
+    BLK: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= T:
+        return
+    lo = tl.load(LO + row)
+    hi = tl.load(HI + row)
+    base = tl.load(BLKBASE + row)
+    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    in_id = cols < K_BLK
+    in_tail = cols == K_BLK
+    lid = tl.load(IDS + row * stride_id + cols, mask=in_id, other=-1)
+    pos = hi - lo
+    has_tail = (pos >= 0) & (((pos + 1) % BLK) != 0)
+    tail_lid = tl.where(has_tail, pos // BLK, -1)
+    lid = tl.where(in_tail, tail_lid, lid)
+    gblk = base + lid
+    valid = (lid >= 0) & (gblk >= 0) & (gblk < NB)
+    out = tl.where(valid, gblk, -1)
+    tl.store(GBLKS + row * stride_g + cols, out, mask=cols <= K_BLK)
+
+
+def build_compact_global_blocks(
+    ids: Tensor,
+    lo: Tensor,
+    hi: Tensor,
+    blk_base: Tensor,
+    num_blocks: int,
+    block_size: int,
+) -> Tensor:
+    """Convert local document-relative block IDs ``[T, K_blk]`` + causal partial tail
+    into global block IDs ``[T, K_blk + 1]`` (``-1`` for masked slots).
+    """
+    T, k_blk = ids.shape
+    g_blks = torch.empty((T, k_blk + 1), dtype=torch.int32, device=ids.device)
+    if T == 0:
+        return g_blks
+    ids_c = ids.contiguous()
+    TILE = 256
+    _qsa_build_compact_gblks_kernel[(T, triton.cdiv(k_blk + 1, TILE))](
+        ids_c,
+        lo.contiguous(),
+        hi.contiguous(),
+        blk_base.contiguous(),
+        g_blks,
+        ids_c.stride(0),
+        g_blks.stride(0),
+        T,
+        k_blk,
+        num_blocks,
+        BLK=block_size,
+        TILE=TILE,
+    )
+    return g_blks
+
+
+@triton.jit
+def _qsa_direct_fwd_kernel(
+    Q,
+    K,
+    V,
+    GBLKS,
+    LO,
+    HI,
+    BLOCK_FIRST,
+    BLOCK_LAST,
+    OUT,
+    LSE,
+    stride_qt,
+    stride_qh,
+    stride_kt,
+    stride_kh,
+    stride_vt,
+    stride_vh,
+    stride_gt,
+    stride_ot,
+    stride_oh,
+    T,
+    W,
+    scale,
+    GROUP: tl.constexpr,
+    G_PAD: tl.constexpr,
+    D: tl.constexpr,
+    BLK: tl.constexpr,
+    BK_BLKS: tl.constexpr,
+    BK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    hkv = tl.program_id(1).to(tl.int64)
+    offs_g = tl.arange(0, G_PAD)
+    offs_d = tl.arange(0, D)
+    g_mask = offs_g < GROUP
+    h_idx = hkv * GROUP + offs_g
+
+    q_reg = tl.load(
+        Q + row * stride_qt + h_idx[:, None] * stride_qh + offs_d[None, :],
+        mask=g_mask[:, None],
+        other=0.0,
+    )
+    q_lo = tl.load(LO + row)
+    q_hi = tl.load(HI + row)
+
+    m_i = tl.full((G_PAD, ), float('-inf'), tl.float32)
+    l_i = tl.zeros((G_PAD, ), tl.float32)
+    acc = tl.zeros((G_PAD, D), tl.float32)
+
+    LOG2E: tl.constexpr = 1.4426950408889634
+    offs_b_local = tl.arange(0, BK_BLKS)
+    offs_r = tl.arange(0, BLK)
+
+    for slot0 in range(0, W, BK_BLKS):
+        offs_slot = slot0 + offs_b_local
+        b_ids = tl.load(GBLKS + row * stride_gt + offs_slot, mask=offs_slot < W, other=-1)
+        if tl.max(b_ids, axis=0) >= 0:
+            b_valid = b_ids >= 0
+            safe_b = tl.where(b_valid, b_ids, 0).to(tl.int64)
+            bf = tl.load(BLOCK_FIRST + safe_b, mask=b_valid, other=0)
+            bl = tl.load(BLOCK_LAST + safe_b, mask=b_valid, other=-1)
+            tok_2d = bf[:, None] + offs_r[None, :]
+            ok_2d = b_valid[:, None] & (tok_2d <= bl[:, None]) & (tok_2d >= q_lo) & (tok_2d <= q_hi)
+            tok = tl.reshape(tok_2d, (BK, ))
+            ok = tl.reshape(ok_2d, (BK, ))
+            if tl.sum(ok.to(tl.int32), axis=0) > 0:
+                safe_tok = tl.where(ok, tok, 0).to(tl.int64)
+                k_tile = tl.load(
+                    K + safe_tok[:, None] * stride_kt + hkv * stride_kh + offs_d[None, :],
+                    mask=ok[:, None],
+                    other=0.0,
+                )
+                s = tl.dot(q_reg, tl.trans(k_tile)) * scale
+                s = tl.where(ok[None, :], s, float('-inf'))
+
+                m_ij = tl.max(s, axis=1)
+                m_new = tl.maximum(m_i, m_ij)
+                m_use = tl.where(m_new == float('-inf'), 0.0, m_new)
+                s_safe = tl.where(ok[None, :], s, m_use[:, None] - 1e9)
+                p = tl.where(ok[None, :], tl.exp2((s_safe - m_use[:, None]) * LOG2E), 0.0)
+                m_i_safe = tl.where(m_i == float('-inf'), m_use, m_i)
+                alpha = tl.where(m_i == float('-inf'), 0.0, tl.exp2((m_i_safe - m_use) * LOG2E))
+
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None]
+
+                v_tile = tl.load(
+                    V + safe_tok[:, None] * stride_vt + hkv * stride_vh + offs_d[None, :],
+                    mask=ok[:, None],
+                    other=0.0,
+                )
+                acc += tl.dot(p.to(v_tile.dtype), v_tile)
+                m_i = m_new
+
+    l_safe = tl.where(l_i == 0.0, 1.0, l_i)
+    out = acc / l_safe[:, None]
+    tl.store(
+        OUT + row * stride_ot + h_idx[:, None] * stride_oh + offs_d[None, :],
+        out,
+        mask=g_mask[:, None],
+    )
+    lse = tl.where(m_i == float('-inf'), float('-inf'), m_i + tl.log(l_safe))
+    tl.store(LSE + h_idx * T + row, lse, mask=g_mask)
+
+
+@triton.jit
+def _qsa_direct_dq_kernel(
+    Q,
+    K,
+    V,
+    GBLKS,
+    LO,
+    HI,
+    BLOCK_FIRST,
+    BLOCK_LAST,
+    LSE,
+    DO,
+    DELTA,
+    DQ,
+    stride_qt,
+    stride_qh,
+    stride_kt,
+    stride_kh,
+    stride_vt,
+    stride_vh,
+    stride_gt,
+    stride_dot,
+    stride_doh,
+    stride_dqt,
+    stride_dqh,
+    T,
+    W,
+    scale,
+    GROUP: tl.constexpr,
+    G_PAD: tl.constexpr,
+    D: tl.constexpr,
+    BLK: tl.constexpr,
+    BK_BLKS: tl.constexpr,
+    BK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    hkv = tl.program_id(1).to(tl.int64)
+    offs_g = tl.arange(0, G_PAD)
+    offs_d = tl.arange(0, D)
+    g_mask = offs_g < GROUP
+    h_idx = hkv * GROUP + offs_g
+
+    q_reg = tl.load(
+        Q + row * stride_qt + h_idx[:, None] * stride_qh + offs_d[None, :],
+        mask=g_mask[:, None],
+        other=0.0,
+    )
+    do_reg = tl.load(
+        DO + row * stride_dot + h_idx[:, None] * stride_doh + offs_d[None, :],
+        mask=g_mask[:, None],
+        other=0.0,
+    )
+    lse_reg = tl.load(LSE + h_idx * T + row, mask=g_mask, other=float('-inf'))
+    delta_reg = tl.load(DELTA + h_idx * T + row, mask=g_mask, other=0.0)
+    lse_valid = lse_reg != float('-inf')
+    lse_safe = tl.where(lse_valid, lse_reg, 0.0)
+
+    q_lo = tl.load(LO + row)
+    q_hi = tl.load(HI + row)
+
+    dq_acc = tl.zeros((G_PAD, D), tl.float32)
+
+    LOG2E: tl.constexpr = 1.4426950408889634
+    offs_b_local = tl.arange(0, BK_BLKS)
+    offs_r = tl.arange(0, BLK)
+
+    for slot0 in range(0, W, BK_BLKS):
+        offs_slot = slot0 + offs_b_local
+        b_ids = tl.load(GBLKS + row * stride_gt + offs_slot, mask=offs_slot < W, other=-1)
+        if tl.max(b_ids, axis=0) >= 0:
+            b_valid = b_ids >= 0
+            safe_b = tl.where(b_valid, b_ids, 0).to(tl.int64)
+            bf = tl.load(BLOCK_FIRST + safe_b, mask=b_valid, other=0)
+            bl = tl.load(BLOCK_LAST + safe_b, mask=b_valid, other=-1)
+            tok_2d = bf[:, None] + offs_r[None, :]
+            ok_2d = b_valid[:, None] & (tok_2d <= bl[:, None]) & (tok_2d >= q_lo) & (tok_2d <= q_hi)
+            tok = tl.reshape(tok_2d, (BK, ))
+            ok = tl.reshape(ok_2d, (BK, ))
+            if tl.sum(ok.to(tl.int32), axis=0) > 0:
+                safe_tok = tl.where(ok, tok, 0).to(tl.int64)
+                k_tile = tl.load(
+                    K + safe_tok[:, None] * stride_kt + hkv * stride_kh + offs_d[None, :],
+                    mask=ok[:, None],
+                    other=0.0,
+                )
+                v_tile = tl.load(
+                    V + safe_tok[:, None] * stride_vt + hkv * stride_vh + offs_d[None, :],
+                    mask=ok[:, None],
+                    other=0.0,
+                )
+                s = tl.dot(q_reg, tl.trans(k_tile)) * scale
+                ok_g = ok[None, :] & lse_valid[:, None]
+                s_safe = tl.where(ok_g, s, lse_safe[:, None] - 1e9)
+                p = tl.where(ok_g, tl.exp2((s_safe - lse_safe[:, None]) * LOG2E), 0.0)
+                dp = tl.dot(do_reg, tl.trans(v_tile))
+                ds = p * (dp - delta_reg[:, None]) * scale
+                dq_acc += tl.dot(ds.to(k_tile.dtype), k_tile)
+
+    tl.store(
+        DQ + row * stride_dqt + h_idx[:, None] * stride_dqh + offs_d[None, :],
+        dq_acc,
+        mask=g_mask[:, None],
+    )
+
+
+@triton.jit
+def _qsa_csr_count_kernel(GBLKS, COUNTS, stride_gt, T, W, NB, TILE: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= T:
+        return
+    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    b = tl.load(GBLKS + row * stride_gt + cols, mask=cols < W, other=-1)
+    valid = (cols < W) & (b >= 0) & (b < NB)
+    tl.atomic_add(COUNTS + tl.where(valid, b, 0), 1, mask=valid)
+
+
+@triton.jit
+def _qsa_csr_fill_kernel(GBLKS, CURSOR, CSR_Q, stride_gt, T, W, NB, TILE: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= T:
+        return
+    cols = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    b = tl.load(GBLKS + row * stride_gt + cols, mask=cols < W, other=-1)
+    valid = (cols < W) & (b >= 0) & (b < NB)
+    pos = tl.atomic_add(CURSOR + tl.where(valid, b, 0), 1, mask=valid)
+    tl.store(CSR_Q + pos.to(tl.int64), row.to(tl.int32), mask=valid)
+
+
+def _build_block_csr_tasks(g_blks: Tensor, num_blocks: int, max_q_per_cta: int = 2048):
+    """Build 2-pass Triton Block-CSR (global block -> attending query rows) and Split-Q
+    CTA schedule so hot attention-sink blocks parallelize across SMs instead of straggling.
+    """
+    T, W = g_blks.shape
+    device = g_blks.device
+    if T == 0 or W == 0 or num_blocks == 0:
+        empty = torch.empty(0, dtype=torch.int32, device=device)
+        return empty, empty, empty, empty, empty
+    counts = torch.zeros(num_blocks, dtype=torch.int32, device=device)
+    TILE = 256
+    grid = (T, triton.cdiv(W, TILE))
+    _qsa_csr_count_kernel[grid](g_blks, counts, g_blks.stride(0), T, W, num_blocks, TILE=TILE)
+
+    offsets = torch.empty(num_blocks + 1, dtype=torch.int32, device=device)
+    offsets[0] = 0
+    torch.cumsum(counts, dim=0, out=offsets[1:])
+    total_edges = int(offsets[-1].item())
+    if total_edges == 0:
+        empty = torch.empty(0, dtype=torch.int32, device=device)
+        return empty, empty, empty, empty, empty
+
+    csr_q = torch.empty(total_edges, dtype=torch.int32, device=device)
+    cursor = offsets[:-1].clone()
+    _qsa_csr_fill_kernel[grid](g_blks, cursor, csr_q, g_blks.stride(0), T, W, num_blocks, TILE=TILE)
+
+    active_blks = torch.nonzero(counts > 0, as_tuple=False).squeeze(-1).to(torch.int32)
+    active_cnts = counts[active_blks]
+    n_chunks = (active_cnts + max_q_per_cta - 1) // max_q_per_cta
+    task_blk = torch.repeat_interleave(active_blks, n_chunks)
+    task_split = torch.repeat_interleave((n_chunks > 1).to(torch.int32), n_chunks)
+    chunk_starts = torch.cumsum(n_chunks, dim=0) - n_chunks
+    local_chunk = torch.arange(task_blk.numel(), device=device, dtype=torch.int32) - torch.repeat_interleave(
+        chunk_starts, n_chunks)
+    blk_start = offsets[task_blk]
+    blk_end = offsets[task_blk + 1]
+    task_start = blk_start + local_chunk * max_q_per_cta
+    task_end = torch.minimum(task_start + max_q_per_cta, blk_end)
+    return csr_q, task_blk, task_start, task_end, task_split
+
+
+@triton.jit
+def _qsa_direct_dkdv_kernel(
+    Q,
+    K,
+    V,
+    LO,
+    HI,
+    BLOCK_FIRST,
+    BLOCK_LAST,
+    CSR_Q,
+    TASK_BLK,
+    TASK_START,
+    TASK_END,
+    TASK_SPLIT,
+    LSE,
+    DO,
+    DELTA,
+    DK,
+    DV,
+    stride_qt,
+    stride_qh,
+    stride_kt,
+    stride_kh,
+    stride_vt,
+    stride_vh,
+    stride_dot,
+    stride_doh,
+    stride_dkt,
+    stride_dkh,
+    stride_dvt,
+    stride_dvh,
+    T,
+    scale,
+    GROUP: tl.constexpr,
+    D: tl.constexpr,
+    BLK: tl.constexpr,
+    BLK_PAD: tl.constexpr,
+    BQ_Q: tl.constexpr,
+    M: tl.constexpr,
+):
+    """GQA-flattened Block-CSR dK/dV kernel.
+
+    Flattens (BQ_Q queries x GROUP heads sharing hkv) into a single M-row Tensor-Core
+    MMA so all GROUP heads of each gathered query load as one contiguous burst with
+    no inner head loop.
+    """
+    pid_task = tl.program_id(0).to(tl.int64)
+    hkv = tl.program_id(1).to(tl.int64)
+    T_i64 = T.to(tl.int64)
+
+    b = tl.load(TASK_BLK + pid_task).to(tl.int64)
+    e_start = tl.load(TASK_START + pid_task)
+    e_end = tl.load(TASK_END + pid_task)
+    is_split = tl.load(TASK_SPLIT + pid_task)
+
+    bf = tl.load(BLOCK_FIRST + b)
+    bl = tl.load(BLOCK_LAST + b)
+    offs_r = tl.arange(0, BLK_PAD)
+    offs_d = tl.arange(0, D)
+    tok_ids = bf + offs_r
+    tok_valid = (offs_r < BLK) & (tok_ids <= bl)
+    safe_tok = tl.where(tok_valid, tok_ids, 0).to(tl.int64)
+
+    k_b = tl.load(
+        K + safe_tok[:, None] * stride_kt + hkv * stride_kh + offs_d[None, :],
+        mask=tok_valid[:, None],
+        other=0.0,
+    )
+    v_b = tl.load(
+        V + safe_tok[:, None] * stride_vt + hkv * stride_vh + offs_d[None, :],
+        mask=tok_valid[:, None],
+        other=0.0,
+    )
+
+    dk_acc = tl.zeros((BLK_PAD, D), tl.float32)
+    dv_acc = tl.zeros((BLK_PAD, D), tl.float32)
+
+    LOG2E: tl.constexpr = 1.4426950408889634
+    offs_m = tl.arange(0, M)
+    q_local = offs_m // GROUP
+    g_local = offs_m % GROUP
+    m_in_group = q_local < BQ_Q
+    h_local = hkv * GROUP + g_local
+
+    for e0 in range(e_start, e_end, BQ_Q):
+        offs_e = e0 + q_local
+        e_valid = m_in_group & (offs_e < e_end)
+        q_rows = tl.load(CSR_Q + offs_e.to(tl.int64), mask=e_valid, other=0).to(tl.int64)
+        q_lo = tl.load(LO + q_rows, mask=e_valid, other=0)
+        q_hi = tl.load(HI + q_rows, mask=e_valid, other=-1)
+
+        q_flat = tl.load(
+            Q + q_rows[:, None] * stride_qt + h_local[:, None] * stride_qh + offs_d[None, :],
+            mask=e_valid[:, None],
+            other=0.0,
+        )
+        do_flat = tl.load(
+            DO + q_rows[:, None] * stride_dot + h_local[:, None] * stride_doh + offs_d[None, :],
+            mask=e_valid[:, None],
+            other=0.0,
+        )
+        lse_flat = tl.load(LSE + h_local * T_i64 + q_rows, mask=e_valid, other=float('-inf'))
+        delta_flat = tl.load(DELTA + h_local * T_i64 + q_rows, mask=e_valid, other=0.0)
+        lse_valid = lse_flat != float('-inf')
+        lse_safe = tl.where(lse_valid, lse_flat, 0.0)
+
+        ok = e_valid[:, None] & lse_valid[:, None] & tok_valid[None, :] & (tok_ids[None, :] >= q_lo[:, None]) & (
+            tok_ids[None, :] <= q_hi[:, None])
+        s = tl.dot(q_flat, tl.trans(k_b)) * scale
+        s_safe = tl.where(ok, s, lse_safe[:, None] - 1e9)
+        p = tl.where(ok, tl.exp2((s_safe - lse_safe[:, None]) * LOG2E), 0.0)
+
+        dv_acc += tl.dot(tl.trans(p.to(do_flat.dtype)), do_flat)
+        dp = tl.dot(do_flat, tl.trans(v_b))
+        ds = p * (dp - delta_flat[:, None]) * scale
+        dk_acc += tl.dot(tl.trans(ds.to(q_flat.dtype)), q_flat)
+
+    dk_ptrs = DK + safe_tok[:, None] * stride_dkt + hkv * stride_dkh + offs_d[None, :]
+    dv_ptrs = DV + safe_tok[:, None] * stride_dvt + hkv * stride_dvh + offs_d[None, :]
+    if is_split == 0:
+        tl.store(dk_ptrs, dk_acc, mask=tok_valid[:, None])
+        tl.store(dv_ptrs, dv_acc, mask=tok_valid[:, None])
+    else:
+        tl.atomic_add(dk_ptrs, dk_acc, mask=tok_valid[:, None])
+        tl.atomic_add(dv_ptrs, dv_acc, mask=tok_valid[:, None])
+
+
+class _QSADirectBlockAttn(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, q, k, v, g_blks, lo, hi, block_first, block_last, scale, block_size, recompute):
+        T, Hq, D = q.shape
+        Hkv = k.shape[1]
+        assert Hq % Hkv == 0
+        qc, kc, vc = q.contiguous(), k.contiguous(), v.contiguous()
+        g_blksc = g_blks.contiguous()
+        loc, hic = lo.contiguous(), hi.contiguous()
+        bf_c, bl_c = block_first.contiguous(), block_last.contiguous()
+
+        saved = recompute.saved if recompute is not None else None
+        if saved is None or recompute.verify:
+            o, lse = _QSADirectBlockAttn.compute_forward(qc, kc, vc, g_blksc, loc, hic, bf_c, bl_c, scale, block_size)
+        if saved is not None:
+            saved_o, saved_lse = saved
+            if saved_o.shape != (T, Hq, D) or saved_lse.shape != (Hq, T):
+                raise RuntimeError('Packed QSA checkpoint layout changed during recomputation')
+            if recompute.verify and (not torch.equal(o, saved_o) or not torch.equal(lse, saved_lse)):
+                raise RuntimeError('Packed QSA recomputation changed output or logsumexp')
+            o, lse = saved
+            recompute.saved = None
+        elif recompute is not None:
+            recompute.saved = o, lse
+
+        ctx.save_for_backward(qc, kc, vc, g_blksc, loc, hic, bf_c, bl_c, o, lse)
+        ctx.scale = scale
+        ctx.group = Hq // Hkv
+        ctx.block_size = block_size
+        return o.to(q.dtype)
+
+    @staticmethod
+    def compute_forward(qc, kc, vc, g_blksc, loc, hic, bf_c, bl_c, scale, block_size):
+        T, Hq, D = qc.shape
+        Hkv = kc.shape[1]
+        group = Hq // Hkv
+        g_pad = max(16, triton.next_power_of_2(group))
+        bk_blks = max(1, 128 // block_size)
+        bk = bk_blks * block_size
+        o = torch.empty(T, Hq, D, device=qc.device, dtype=torch.float32)
+        lse = torch.empty(Hq, T, device=qc.device, dtype=torch.float32)
+        if T == 0:
+            return o, lse
+        _qsa_direct_fwd_kernel[(T, Hkv)](
+            qc,
+            kc,
+            vc,
+            g_blksc,
+            loc,
+            hic,
+            bf_c,
+            bl_c,
+            o,
+            lse,
+            qc.stride(0),
+            qc.stride(1),
+            kc.stride(0),
+            kc.stride(1),
+            vc.stride(0),
+            vc.stride(1),
+            g_blksc.stride(0),
+            o.stride(0),
+            o.stride(1),
+            T,
+            g_blksc.shape[1],
+            scale,
+            GROUP=group,
+            G_PAD=g_pad,
+            D=D,
+            BLK=block_size,
+            BK_BLKS=bk_blks,
+            BK=bk,
+            num_warps=4,
+            num_stages=2,
+        )
+        return o, lse
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        qc, kc, vc, g_blksc, loc, hic, bf_c, bl_c, o, lse = ctx.saved_tensors
+        T, Hq, D = qc.shape
+        Hkv = kc.shape[1]
+        group = ctx.group
+        block_size = ctx.block_size
+        do = grad_out.contiguous().to(qc.dtype)
+        delta = (do.float() * o.float()).sum(-1).transpose(0, 1).contiguous()
+        dq = torch.empty(T, Hq, D, device=qc.device, dtype=torch.float32)
+        dk = torch.zeros(kc.shape, device=kc.device, dtype=torch.float32)
+        dv = torch.zeros(vc.shape, device=vc.device, dtype=torch.float32)
+        if T == 0:
+            return (dq.to(qc.dtype), dk.to(kc.dtype), dv.to(vc.dtype)) + (None, ) * 8
+
+        g_pad = max(16, triton.next_power_of_2(group))
+        bk_blks = max(1, 32 // block_size)
+        bk = bk_blks * block_size
+        _qsa_direct_dq_kernel[(T, Hkv)](
+            qc,
+            kc,
+            vc,
+            g_blksc,
+            loc,
+            hic,
+            bf_c,
+            bl_c,
+            lse,
+            do,
+            delta,
+            dq,
+            qc.stride(0),
+            qc.stride(1),
+            kc.stride(0),
+            kc.stride(1),
+            vc.stride(0),
+            vc.stride(1),
+            g_blksc.stride(0),
+            do.stride(0),
+            do.stride(1),
+            dq.stride(0),
+            dq.stride(1),
+            T,
+            g_blksc.shape[1],
+            ctx.scale,
+            GROUP=group,
+            G_PAD=g_pad,
+            D=D,
+            BLK=block_size,
+            BK_BLKS=bk_blks,
+            BK=bk,
+            num_warps=4,
+            num_stages=2,
+        )
+
+        csr_q, task_blk, task_start, task_end, task_split = _build_block_csr_tasks(g_blksc, bf_c.shape[0])
+        if task_blk.numel() > 0:
+            blk_pad = max(16, triton.next_power_of_2(block_size))
+            bq_q = max(1, 64 // group)
+            m_tile = triton.next_power_of_2(max(16, bq_q * group))
+            _qsa_direct_dkdv_kernel[(task_blk.numel(), Hkv)](
+                qc,
+                kc,
+                vc,
+                loc,
+                hic,
+                bf_c,
+                bl_c,
+                csr_q,
+                task_blk,
+                task_start,
+                task_end,
+                task_split,
+                lse,
+                do,
+                delta,
+                dk,
+                dv,
+                qc.stride(0),
+                qc.stride(1),
+                kc.stride(0),
+                kc.stride(1),
+                vc.stride(0),
+                vc.stride(1),
+                do.stride(0),
+                do.stride(1),
+                dk.stride(0),
+                dk.stride(1),
+                dv.stride(0),
+                dv.stride(1),
+                T,
+                ctx.scale,
+                GROUP=group,
+                D=D,
+                BLK=block_size,
+                BLK_PAD=blk_pad,
+                BQ_Q=bq_q,
+                M=m_tile,
+                num_warps=4,
+                num_stages=3,
+            )
+        return (dq.to(qc.dtype), dk.to(kc.dtype), dv.to(vc.dtype)) + (None, ) * 8
+
+
+def qsa_direct_block_attention(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    g_blks: Tensor,
+    lo: Tensor,
+    hi: Tensor,
+    block_first: Tensor,
+    block_last: Tensor,
+    scale: float,
+    block_size: int = 4,
+    recompute: QSARecomputeState | None = None,
+) -> Tensor:
+    """Direct block-gather QSA attention over global block IDs ``[T, W]`` (``-1`` pad)."""
+    return _QSADirectBlockAttn.apply(q, k, v, g_blks, lo, hi, block_first, block_last, scale, block_size, recompute)

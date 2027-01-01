@@ -9,7 +9,14 @@ import torch
 
 from mcore_bridge.utils import get_env_args, get_logger
 
-from .qsa_block_sparse_attn import build_bitpacked_sel, compact_bitmap, qsa_block_sparse_attention
+from .qsa_block_sparse_attn import (
+    build_bitpacked_sel,
+    build_compact_global_blocks,
+    compact_bitmap,
+    qsa_block_sparse_attention,
+    qsa_direct_block_attention,
+    use_qsa_direct_block_kernel,
+)
 
 logger = get_logger()
 
@@ -166,6 +173,32 @@ def _block_form(indices, layout: _PackedBlockLayout, block_size: int):
             layout.block_last_token.to(torch.int32))
 
 
+def _try_token_indices_to_global_blocks(indices: torch.Tensor, layout: _PackedBlockLayout, block_size: int):
+    """Fast-path block-ID extraction when ``indices`` is laid out as ``W`` disjoint
+    ``block_size``-token blocks (as produced by ``QSAIndexer``). Returns ``None`` to
+    fall back to the bitmap path for arbitrary unaligned token selections.
+    """
+    T, K = indices.shape
+    if K == 0 or K % block_size != 0:
+        return None
+    W = K // block_size
+    grouped = indices.contiguous().view(T, W, block_size)
+    col0 = grouped[:, :, 0]
+    valid = grouped >= 0
+    col0_valid = col0 >= 0
+    if bool((valid & ~col0_valid.unsqueeze(-1)).any()):
+        return None
+    tok_base = layout.token_start.unsqueeze(1)
+    if bool((col0_valid & (((col0 - tok_base) % block_size) != 0)).any()):
+        return None
+    offs = torch.arange(block_size, device=indices.device, dtype=indices.dtype)
+    if bool((valid & ((grouped - col0.unsqueeze(-1)) != offs)).any()):
+        return None
+    blk_base = layout.token_block_start.unsqueeze(1)
+    g_blks = torch.where(col0_valid, blk_base + (col0 - tok_base) // block_size, -1).to(torch.int32)
+    return g_blks
+
+
 def _compact_attention(query, key, value, ids, q_pos, cu, scale, ratio, recompute=None):
     """Retain the original 64-row query tiles in order, omitting entirely remote tiles."""
     if ids.shape[0] != query.shape[0] or len(q_pos) != ids.shape[0]:
@@ -173,6 +206,24 @@ def _compact_attention(query, key, value, ids, q_pos, cu, scale, ratio, recomput
     total = key.shape[0]
     device = query.device
     layout = _PackedBlockLayout(cu, ratio, device)
+    if use_qsa_direct_block_kernel() and query.is_cuda and ratio <= 16 and (ratio & (ratio - 1)) == 0:
+        q_pos_i = q_pos.to(device=device, dtype=torch.int32)
+        starts = layout.token_start[q_pos].to(torch.int32)
+        bases = layout.token_block_start[q_pos].to(torch.int32)
+        g_blks = build_compact_global_blocks(ids, starts, q_pos_i, bases, layout.num_blocks, ratio)
+        return qsa_direct_block_attention(
+            query,
+            key,
+            value,
+            g_blks,
+            starts,
+            q_pos_i,
+            layout.block_first_token.to(torch.int32),
+            layout.block_last_token.to(torch.int32),
+            scale,
+            ratio,
+            recompute,
+        )
     tiles, inverse = torch.unique_consecutive(q_pos // 64, return_inverse=True)
     rows = inverse * 64 + q_pos % 64
     positions = (tiles[:, None] * 64 + torch.arange(64, device=device)).flatten().clamp_max_(total - 1)
@@ -207,6 +258,23 @@ def qsa_sparse_attention_thd(q, k, v, indices, cu_seqlens, scale, block_size):
         raise ValueError(f'QSA packed attention needs cu_seqlens whose last entry is {q.shape[0]}, '
                          f'got {None if cu_seqlens is None else cu_seqlens.tolist()}.')
     layout = _PackedBlockLayout(cu, block_size, q.device)
+    if use_qsa_direct_block_kernel() and block_size <= 16 and (block_size & (block_size - 1)) == 0:
+        g_blks = _try_token_indices_to_global_blocks(indices, layout, block_size)
+        if g_blks is not None:
+            tok_base = layout.token_start.to(torch.int32)
+            hi = torch.arange(q.shape[0], dtype=torch.int32, device=q.device)
+            return qsa_direct_block_attention(
+                q,
+                k,
+                v,
+                g_blks,
+                tok_base,
+                hi,
+                layout.block_first_token.to(torch.int32),
+                layout.block_last_token.to(torch.int32),
+                scale,
+                block_size,
+            )
     sel, lo, hi, blk_base, tok_base, block_first, block_last = _block_form(indices.contiguous(), layout, block_size)
     return qsa_block_sparse_attention(q, k, v, sel, lo, hi, blk_base, tok_base, block_first, block_last, scale,
                                       block_size)
