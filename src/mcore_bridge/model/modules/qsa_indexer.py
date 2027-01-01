@@ -1,10 +1,20 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import math
+import os
 import torch
 from megatron.core.extensions.transformer_engine import TELinear
 from torch import nn
 
 from mcore_bridge.utils import get_env_args
+
+try:
+    import triton
+    import triton.language as tl
+    _HAVE_TRITON = True
+except Exception:
+    triton = None
+    tl = None
+    _HAVE_TRITON = False
 
 # Byte budget for the transient score tile: scoring is chunked over queries to avoid OOM.
 # Tests monkeypatch this to compare chunked vs un-chunked selection.
@@ -59,6 +69,213 @@ def _packed_query_ranges(start, end, cp_size, cp_rank):
     return ((front, front + half), (back, back + half))
 
 
+if _HAVE_TRITON:
+
+    @triton.jit
+    def _fused_qsa_index_score_kernel(
+        Q,
+        K,
+        VIS,
+        OUT,
+        stride_qt,
+        stride_qh,
+        stride_kb,
+        stride_ot,
+        Tq,
+        Nb,
+        inv_scale,
+        HEADS: tl.constexpr,
+        D: tl.constexpr,
+        BQ: tl.constexpr,
+        BK: tl.constexpr,
+        MODE: tl.constexpr,
+    ):
+        """Fused multi-head ReLU-sum block scoring with causal tile skip.
+
+        MODE: 0 = bf16/fp16 Tensor Core (exact on bf16/fp16 inputs, FP32 acc),
+              1 = TF32 Tensor Core (FP32 acc),
+              2 = IEEE FP32.
+        """
+        pid_q = tl.program_id(0).to(tl.int64)
+        pid_k = tl.program_id(1).to(tl.int64)
+        offs_q = pid_q * BQ + tl.arange(0, BQ)
+        offs_k = pid_k * BK + tl.arange(0, BK)
+        qm = offs_q < Tq
+        km = offs_k < Nb
+        vis = tl.load(VIS + offs_q, mask=qm, other=0)
+        if pid_k * BK >= tl.max(vis, axis=0):
+            tl.store(
+                OUT + offs_q[:, None] * stride_ot + offs_k[None, :],
+                tl.full((BQ, BK), float('-inf'), tl.float32),
+                mask=qm[:, None] & km[None, :],
+            )
+            return
+        offs_d = tl.arange(0, D)
+        kt = tl.load(K + offs_k[:, None] * stride_kb + offs_d[None, :], mask=km[:, None], other=0.0)
+        if MODE == 0:
+            if kt.dtype == tl.float32:
+                kt = kt.to(tl.bfloat16)
+        else:
+            kt = kt.to(tl.float32)
+
+        acc = tl.zeros((BQ, BK), tl.float32)
+        for h_i in tl.static_range(HEADS):
+            qt = tl.load(
+                Q + offs_q[:, None] * stride_qt + h_i * stride_qh + offs_d[None, :],
+                mask=qm[:, None],
+                other=0.0,
+            )
+            if MODE == 0:
+                if qt.dtype != kt.dtype:
+                    qt = qt.to(kt.dtype)
+                s = tl.dot(qt, tl.trans(kt))
+            elif MODE == 1:
+                s = tl.dot(qt.to(tl.float32), tl.trans(kt), input_precision='tf32')
+            else:
+                s = tl.dot(qt.to(tl.float32), tl.trans(kt), input_precision='ieee')
+            acc += tl.maximum(s, 0.0)
+
+        acc = acc * inv_scale
+        acc = tl.where(km[None, :] & (offs_k[None, :] < vis[:, None]), acc, float('-inf'))
+        tl.store(OUT + offs_q[:, None] * stride_ot + offs_k[None, :], acc, mask=qm[:, None] & km[None, :])
+
+    @triton.jit
+    def _qsa_stable_topk_keys_kernel(scores, keys, cols, n_elem, shift, BLOCK: tl.constexpr):
+        off = (tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64))
+        mask = off < n_elem
+        bits = tl.load(scores + off, mask=mask, other=0.0).to(tl.uint32, bitcast=True)
+        bits = tl.where((bits & 0x7FFFFFFF) == 0, 0, bits).to(tl.uint32)
+        ordered = tl.where((bits & 0x80000000) != 0, ~bits, bits ^ 0x80000000)
+        key = (ordered.to(tl.int64) << shift) + (cols - 1 - (off % cols))
+        tl.store(keys + off, key, mask=mask)
+
+
+def _resolve_indexer_mode(q: torch.Tensor, block_keys: torch.Tensor) -> int:
+    prec = os.environ.get('QSA_INDEXER_PRECISION', 'auto').strip().lower()
+    if prec == 'auto':
+        if q.dtype in (torch.bfloat16, torch.float16) and block_keys.dtype == q.dtype:
+            return 0
+        return 1
+    if prec == 'bf16':
+        return 0
+    if prec == 'tf32':
+        return 1
+    if prec in ('fp32', 'ieee'):
+        return 2
+    raise ValueError(f'Unsupported QSA_INDEXER_PRECISION={prec!r}; expected auto|bf16|tf32|fp32')
+
+
+@torch.no_grad()
+def _score_packed_blocks_triton(q, block_keys, cu_seqlens, compress_ratio, block_topk, *, cp_size=1, cp_rank=0,
+                                compact=False):
+    """Fused Triton Tensor-Core block scorer + causal prefix pruning + fast Top-K.
+
+    Returns ``None`` when disabled or unsupported so ``_score_packed_blocks`` falls
+    back cleanly to the reference PyTorch implementation.
+    """
+    if not _HAVE_TRITON or os.environ.get('QSA_INDEXER_FUSED', '1') in ('0', 'false', 'False'):
+        return None
+    if not (q.is_cuda and block_keys.is_cuda):
+        return None
+    total, heads, dim = q.shape
+    if dim < 16 or (dim & (dim - 1)) != 0 or heads < 1:
+        return None
+    if q.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return None
+    if not 0 <= cp_rank < cp_size:
+        raise ValueError(f'Invalid context parallel rank {cp_rank} for size {cp_size}')
+
+    mode = _resolve_indexer_mode(q, block_keys)
+    stable_topk = os.environ.get('QSA_INDEXER_STABLE_TOPK', '0') in ('1', 'true', 'True')
+
+    q_c = q if q.stride(-1) == 1 else q.contiguous()
+    k_c = block_keys if block_keys.stride(-1) == 1 else block_keys.contiguous()
+    k = min(block_topk, k_c.shape[0])
+    device = q_c.device
+    if compact:
+        top_blocks = torch.full((total // cp_size, k), -1, dtype=torch.int32, device=device)
+        keep = None
+    else:
+        top_blocks = torch.zeros(total, k, dtype=torch.long, device=device)
+        keep = torch.zeros(total, k, dtype=torch.bool, device=device)
+
+    boundaries = cu_seqlens.tolist()
+    block_start = 0
+    inv_scale = 1.0 / math.sqrt(dim)
+
+    for doc_start, doc_end in zip(boundaries, boundaries[1:]):
+        if compact and (doc_end - doc_start) % (2 * cp_size):
+            raise ValueError('Packed QSA requires padded zigzag document lengths')
+        local_start = doc_start // cp_size
+        blocks = (doc_end - doc_start) // compress_ratio
+        block_end = block_start + blocks
+        if blocks and k:
+            local_k = min(k, blocks)
+            kd = k_c[block_start:block_end]
+            # Cap query chunk at 4096 rows (and honor _QSA_INDEX_SCORE_CHUNK_BYTES if lowered)
+            max_rows_budget = max(1, _QSA_INDEX_SCORE_CHUNK_BYTES // max(1, blocks * 4))
+            q_chunk = min(4096, max_rows_budget)
+            ranges = _packed_query_ranges(doc_start, doc_end, cp_size, cp_rank)
+            for left, right in ranges:
+                for qs in range(left, right, q_chunk):
+                    qe = min(qs + q_chunk, right)
+                    tq = qe - qs
+                    width = max(local_k, (qe - doc_start) // compress_ratio)
+                    vis = ((torch.arange(qs, qe, device=device, dtype=torch.int32) - doc_start + 1) // compress_ratio)
+                    if width <= local_k:
+                        # Every visible block fits inside local_k: no scoring or top-k needed.
+                        sel = torch.arange(local_k, device=device, dtype=torch.int32).unsqueeze(0).expand(tq, local_k)
+                    else:
+                        sc = torch.empty((tq, width), device=device, dtype=torch.float32)
+                        q_sub = q_c[qs:qe]
+                        _fused_qsa_index_score_kernel[(triton.cdiv(tq, 64), triton.cdiv(width, 64))](
+                            q_sub,
+                            kd,
+                            vis,
+                            sc,
+                            q_sub.stride(0),
+                            q_sub.stride(1),
+                            kd.stride(0),
+                            sc.stride(0),
+                            tq,
+                            width,
+                            inv_scale,
+                            HEADS=heads,
+                            D=dim,
+                            BQ=64,
+                            BK=64,
+                            MODE=mode,
+                            num_warps=4,
+                            num_stages=3,
+                        )
+                        if stable_topk and (width - 1).bit_length() <= 30:
+                            keys_i64 = torch.empty_like(sc, dtype=torch.int64)
+                            n_elem = sc.numel()
+                            shift = (width - 1).bit_length()
+                            _qsa_stable_topk_keys_kernel[(triton.cdiv(n_elem, 1024), )](
+                                sc, keys_i64, width, n_elem, shift, BLOCK=1024)
+                            sel = keys_i64.topk(local_k, dim=-1, sorted=False).indices
+                            del keys_i64
+                        elif stable_topk:
+                            sel = _stable_topk_indices(sc, local_k)
+                        else:
+                            sel = sc.topk(local_k, dim=-1, largest=True, sorted=False).indices
+                        del sc
+                    valid_sel = sel < vis[:, None]
+                    if compact:
+                        local_end = local_start + tq
+                        ids = sel.to(torch.int32).masked_fill(~valid_sel, -1)
+                        top_blocks[local_start:local_end, :local_k] = ids
+                        local_start = local_end
+                    else:
+                        top_blocks[qs:qe, :local_k] = sel.long() + block_start
+                        keep[qs:qe, :local_k] = valid_sel
+            if compact and local_start != doc_end // cp_size:
+                raise RuntimeError('Incomplete compact QSA query rows')
+        block_start = block_end
+    return top_blocks, keep
+
+
 @torch.no_grad()
 def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk, *, cp_size=1, cp_rank=0, compact=False):
     """Score each packed document against its own complete blocks.
@@ -71,6 +288,20 @@ def _score_packed_blocks(q, block_keys, cu_seqlens, compress_ratio, block_topk, 
     Compact output stores document-relative int32 IDs in local query order
     with -1 for masked slots. The consumer reconstructs the causal tail.
     """
+    fast_fn = globals().get('_score_packed_blocks_triton')
+    if fast_fn is not None and q.is_cuda and block_keys.is_cuda:
+        res = fast_fn(
+            q,
+            block_keys,
+            cu_seqlens,
+            compress_ratio,
+            block_topk,
+            cp_size=cp_size,
+            cp_rank=cp_rank,
+            compact=compact,
+        )
+        if res is not None:
+            return res
     if not 0 <= cp_rank < cp_size:
         raise ValueError(f'Invalid context parallel rank {cp_rank} for size {cp_size}')
     total, heads, dim = q.shape
